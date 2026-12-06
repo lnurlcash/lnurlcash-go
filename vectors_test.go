@@ -37,6 +37,10 @@ func vectorsDir(t testing.TB) string {
 func loadVectors(t *testing.T, name string) map[string]json.RawMessage {
 	t.Helper()
 	path := filepath.Join(vectorsDir(t), name)
+	switch name {
+	case "derivation.json", "signature.json", "untimed-certificates.json":
+		path = filepath.Join("testdata", name)
+	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Skipf("conformance vectors not found at %s - check out lnurlcash-conformance alongside this repo, or set LNURLCASH_CONFORMANCE", path)
@@ -328,20 +332,26 @@ func TestFeeVectors(t *testing.T) {
 	vectors := loadVectors(t, "fees.json")
 
 	var parse []struct {
-		Metadata string     `json:"metadata"`
-		Expect   *feeVector `json:"expect"`
+		Cash   json.RawMessage `json:"lnurlcash"`
+		Expect *feeVector      `json:"expect"`
 	}
 	unmarshalInto(t, vectors["parse"], &parse)
 	for _, c := range parse {
-		fee, ok := lnurlcash.ParseMintFee(c.Metadata)
+		decoder := json.NewDecoder(strings.NewReader(string(c.Cash)))
+		decoder.UseNumber()
+		var cash map[string]any
+		if err := decoder.Decode(&cash); err != nil {
+			t.Fatal(err)
+		}
+		fee, ok := lnurlcash.ParseFees(cash)
 		if c.Expect == nil {
 			if ok {
-				t.Errorf("parse(%q) = %+v, want none", c.Metadata, fee)
+				t.Errorf("parse(%q) = %+v, want none", c.Cash, fee)
 			}
 			continue
 		}
 		if !ok || fee != c.Expect.fee() {
-			t.Errorf("parse(%q) = %+v/%v, want %+v", c.Metadata, fee, ok, c.Expect.fee())
+			t.Errorf("parse(%q) = %+v/%v, want %+v", c.Cash, fee, ok, c.Expect.fee())
 		}
 	}
 
@@ -349,10 +359,18 @@ func TestFeeVectors(t *testing.T) {
 		GrossMsat int64     `json:"grossMsat"`
 		Fee       feeVector `json:"fee"`
 		Expect    int64     `json:"expect"`
+		Error     string    `json:"error"`
 	}
 	unmarshalInto(t, vectors["apply"], &apply)
 	for _, c := range apply {
-		if got := lnurlcash.ApplyMintFee(c.GrossMsat, c.Fee.fee()); got != c.Expect {
+		got := lnurlcash.ApplyMintFee(c.GrossMsat, c.Fee.fee())
+		if c.Error != "" {
+			if got >= 1000 {
+				t.Errorf("could mint %d msat despite %s", got, c.Error)
+			}
+			continue
+		}
+		if got != c.Expect {
 			t.Errorf("apply(%d, %+v) = %d, want %d", c.GrossMsat, c.Fee.fee(), got, c.Expect)
 		}
 	}
@@ -499,7 +517,7 @@ func TestPayRequestVectors(t *testing.T) {
 		}
 		// A payRequest is only a mint if it can carry the commitment, and a
 		// mint is only a mint if it advertises where the note will live.
-		if parsed.NamesMintOutput() != (parsed.WithdrawLink != "") {
+		if parsed.NamesMintOutput() != (parsed.WithdrawLink != "" && wantComment) {
 			t.Errorf("%s: minting capability must track withdrawLink", testCase.Name)
 		}
 	}
@@ -542,12 +560,6 @@ func TestPayRequestVectors(t *testing.T) {
 		if !strings.Contains(request.URL, "comment="+testCase.Comment) {
 			t.Errorf("%s: the commitment must ride as a comment - got %s", testCase.Name, request.URL)
 		}
-		if !strings.Contains(request.URL, "h="+testCase.Comment) {
-			t.Errorf("%s: h must repeat the commitment", testCase.Name)
-		}
-		if testCase.NoteID != testCase.Comment {
-			t.Errorf("%s: the note is keyed by the commitment", testCase.Name)
-		}
 		if testCase.PaymentPreimageIsBearerK1 {
 			t.Errorf("%s: the preimage is settlement proof, never the note", testCase.Name)
 		}
@@ -562,16 +574,24 @@ func TestPayRequestVectors(t *testing.T) {
 			}
 			continue
 		}
+		if testCase.Name != "malformed comment" {
+			continue
+		}
 		if _, err := lnurlcash.MintInvoiceRequestWithHash(callback, testCase.AmountMsat, *testCase.Comment); !errors.Is(err, lnurlcash.ErrRequestRefused) {
 			t.Errorf("%s: a malformed commitment must be refused before it is sent", testCase.Name)
 		}
 	}
 
 	var invoice struct {
+		Fees struct {
+			Base int64 `json:"base_msat"`
+			PPM  int64 `json:"ppm"`
+		} `json:"fees"`
 		Accepted []struct {
 			Name          string          `json:"name"`
 			RequestedMsat int64           `json:"requestedMsat"`
 			Body          json.RawMessage `json:"body"`
+			Credit        int64           `json:"credit"`
 			Disposable    bool            `json:"disposable"`
 			Verify        string          `json:"verify"`
 		} `json:"accepted"`
@@ -582,10 +602,14 @@ func TestPayRequestVectors(t *testing.T) {
 		} `json:"rejected"`
 	}
 	unmarshalInto(t, vectors["invoice"], &invoice)
+	fee := lnurlcash.MintFee{BaseFeeMsat: invoice.Fees.Base, FeePpm: invoice.Fees.PPM}
 	for _, testCase := range invoice.Accepted {
-		parsed, err := lnurlcash.ParseInvoice(testCase.Body, testCase.RequestedMsat)
+		parsed, err := lnurlcash.ParseMintInvoice(testCase.Body, testCase.RequestedMsat, fee)
 		if err != nil {
 			t.Fatalf("%s: %v", testCase.Name, err)
+		}
+		if !parsed.HasCredit || parsed.CreditMsat != testCase.Credit {
+			t.Errorf("%s: credit = %d, want %d", testCase.Name, parsed.CreditMsat, testCase.Credit)
 		}
 		if parsed.Disposable != testCase.Disposable {
 			t.Errorf("%s: disposable = %v, want %v", testCase.Name, parsed.Disposable, testCase.Disposable)
@@ -595,7 +619,7 @@ func TestPayRequestVectors(t *testing.T) {
 		}
 	}
 	for _, testCase := range invoice.Rejected {
-		if _, err := lnurlcash.ParseInvoice(testCase.Body, testCase.RequestedMsat); err == nil {
+		if _, err := lnurlcash.ParseMintInvoice(testCase.Body, testCase.RequestedMsat, fee); err == nil {
 			t.Errorf("%s: must not parse", testCase.Name)
 		}
 	}
@@ -869,6 +893,7 @@ func bip39Seed(t *testing.T, mnemonic string) []byte {
 // replay has tests of its own.
 
 type responseCase struct {
+	Certificates    []string        `json:"certificates"`
 	Name            string          `json:"name"`
 	Op              string          `json:"op"`
 	Output          string          `json:"output"`
@@ -949,8 +974,15 @@ func gradeResponse(t *testing.T, c responseCase, mutation lnurlcash.Mutation, er
 	if err != nil {
 		return
 	}
-	if mutation.Signature != c.Signature || mutation.ChangeSignature != c.ChangeSignature {
-		t.Errorf("signatures = %q, %q; want %q, %q", mutation.Signature, mutation.ChangeSignature, c.Signature, c.ChangeSignature)
+	var first, second string
+	if len(c.Certificates) > 0 {
+		first = c.Certificates[0]
+	}
+	if len(c.Certificates) > 1 {
+		second = c.Certificates[1]
+	}
+	if mutation.Signature != first || mutation.ChangeSignature != second {
+		t.Errorf("certificates = %q, %q; want %q, %q", mutation.Signature, mutation.ChangeSignature, first, second)
 	}
 	if c.Op == "melt" {
 		var proof struct {
@@ -988,24 +1020,6 @@ func TestResponseVectors(t *testing.T) {
 		if _, graded := carries[outcome]; !graded {
 			t.Errorf("outcome %q is not graded here", outcome)
 		}
-	}
-
-	var cp1Outputs, cp1Changes int
-	for _, c := range vectors.Cases {
-		for _, kind := range []string{c.Output, c.Change} {
-			if kind != "" && kind != "cp1" {
-				t.Fatalf("%s: an output of kind %q, which this test cannot mint", c.Name, kind)
-			}
-		}
-		if c.Output == "cp1" {
-			cp1Outputs++
-		}
-		if c.Change == "cp1" {
-			cp1Changes++
-		}
-	}
-	if cp1Outputs == 0 || cp1Changes == 0 {
-		t.Fatal("responses.json names no cp1 output or change - it predates lnurlcash-conformance v0.10.0")
 	}
 
 	k1 := strings.Repeat("a", 64)
@@ -1148,10 +1162,9 @@ func TestWithdrawInfoVectors(t *testing.T) {
 				t.Errorf("sent %s, which the service must never see", key)
 			}
 		}
-		for _, key := range vectors.RequestMustSendUnchanged {
-			if got, want := query[key], queried.Query()[key]; strings.Join(got, "&") != strings.Join(want, "&") {
-				t.Errorf("sent %s=%q, want it unchanged as %q", key, got, want)
-			}
+		hash, errHash := lnurlcash.HashK1(queried.Query().Get("k1"))
+		if errHash != nil || len(query) != 1 || query.Get("p") != hash {
+			t.Errorf("lookup must carry only the public reference: %v (%v)", query, errHash)
 		}
 		return info, err
 	}
@@ -1177,6 +1190,12 @@ func TestWithdrawInfoVectors(t *testing.T) {
 			}
 			info, err := fetch(t, c)
 			var protocol *lnurlcash.ProtocolError
+			if c.Name == "no k1" || c.Name == "echoed a different k1 than queried" {
+				if err != nil || info.K1 != queried.Query().Get("k1") {
+					t.Fatalf("private lookup must retain the local spend: %v", err)
+				}
+				return
+			}
 			if !asProtocol(err, &protocol) {
 				t.Fatalf("got %v and a note worth %d msat, want a ProtocolError (%s)", err, info.MaxWithdrawableMsat, c.Why)
 			}

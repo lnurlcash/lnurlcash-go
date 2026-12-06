@@ -171,7 +171,7 @@ func TestLooksEveryNoteUpByP(t *testing.T) {
 	}
 }
 
-func TestEveryMutationOutputGoesAsP1OrP2(t *testing.T) {
+func TestEveryMutationOutputGoesInTheFormBody(t *testing.T) {
 	part2 := loadPart2(t)
 	k1 := secret(0x11)
 	hash, _ := lnurlcash.HashK1(k1)
@@ -181,27 +181,27 @@ func TestEveryMutationOutputGoesAsP1OrP2(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if q := queryOf(t, rotate.URL); q.Get("k1") != part2.a.Ck1 || q.Get("p1") != part2.b.Cp1 || q.Has("h") {
+	if q := queryOf(t, "?"+rotate.Body); q.Get("k1") != part2.a.Ck1 || q.Get("p") != part2.b.Cp1 || q.Has("h") {
 		t.Errorf("rotate into a key sent %v", q)
 	}
 	// a bearer note's h is the cp1 slot's short form: p1 all the same
 	rotate, _ = lnurlcash.RotateRequestWithHash(callback, part2.a.Ck1, hash)
-	if q := queryOf(t, rotate.URL); q.Get("p1") != hash || q.Has("h") {
+	if q := queryOf(t, "?"+rotate.Body); q.Get("p") != hash || q.Has("h") {
 		t.Errorf("rotate into a hash sent %v", q)
 	}
 
 	split, _ := lnurlcash.SplitRequestWithHash(callback, []string{part2.a.Ck1}, 5000, part2.b.Cp1, hash)
-	if q := queryOf(t, split.URL); q.Get("p1") != part2.b.Cp1 || q.Get("p2") != hash || q.Has("h") || q.Has("h2") {
+	if q := queryOf(t, "?"+split.Body); q.Get("p") != part2.b.Cp1 || len(q["p"]) != 2 || q["p"][1] != hash || q.Has("h") || q.Has("h2") {
 		t.Errorf("split into a key and a hash sent %v", q)
 	}
 	split, _ = lnurlcash.SplitRequestWithHash(callback, []string{part2.a.Ck1}, 5000, hash, part2.b.Cp1)
-	if q := queryOf(t, split.URL); q.Get("p1") != hash || q.Get("p2") != part2.b.Cp1 || q.Has("h") || q.Has("h2") {
+	if q := queryOf(t, "?"+split.Body); q.Get("p") != hash || len(q["p"]) != 2 || q["p"][1] != part2.b.Cp1 || q.Has("h") || q.Has("h2") {
 		t.Errorf("split into a hash and a key sent %v", q)
 	}
 
 	merge, _ := lnurlcash.MergeRequestWithHash(callback, []string{k1, part2.a.Ck1}, part2.c.Cp1)
-	q := queryOf(t, merge.URL)
-	if inputs := q["k1"]; len(inputs) != 2 || inputs[0] != k1 || inputs[1] != part2.a.Ck1 || q.Get("p1") != part2.c.Cp1 {
+	q := queryOf(t, "?"+merge.Body)
+	if inputs := q["k1"]; len(inputs) != 2 || inputs[0] != k1 || inputs[1] != part2.a.Ck1 || q.Get("p") != part2.c.Cp1 {
 		t.Errorf("merging a secret and a ck1 into a key sent %v", q)
 	}
 }
@@ -424,32 +424,30 @@ func mustCk1(t *testing.T, value string) []byte {
 	return decoded.Bytes()
 }
 
-func TestAnEchoedCk1IsComparedByTheNoteItNames(t *testing.T) {
+func TestLookupRetainsTheCallerHeldSpend(t *testing.T) {
 	part2 := loadPart2(t)
 	queried := "https://" + part2.domain + "/w?k1=" + part2.a.Ck1
-	answer := func(k1 string) []byte {
-		body, _ := json.Marshal(map[string]any{
-			"tag": "withdrawRequest", "callback": "https://mint.example/w/cb", "k1": k1,
-			"maxWithdrawable": 21000, "mintPubkey": part2.mintPubkey,
-		})
-		return body
+	request, err := lnurlcash.NoteInfoRequest(queried)
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, spelling := range []string{legacyCk1(t, part2.a.NoteSecretKey), rawMessageCk1(t, part2.a.NoteSecretKey), digestMessageCk1(t, part2.a.NoteSecretKey)} {
-		if _, err := lnurlcash.ParseNoteInfo(answer(spelling), queried, lnurlcash.Policy{}); err != nil {
-			t.Errorf("another spelling of the same note was refused: %v", err)
-		}
+	query := queryOf(t, request.URL)
+	if len(query) != 1 || query.Get("p") != part2.a.Cp1 {
+		t.Fatalf("lookup query = %v, want only the public note reference", query)
 	}
-	var protocol *lnurlcash.ProtocolError
-	if _, err := lnurlcash.ParseNoteInfo(answer(part2.b.Ck1), queried, lnurlcash.Policy{}); !errors.As(err, &protocol) {
-		t.Errorf("a different note's ck1 was accepted as the echo: %v", err)
+	body, err := json.Marshal(map[string]any{
+		"tag": "withdrawRequest", "callback": "https://mint.example/w/cb",
+		"maxWithdrawable": 21000, "payLink": "https://mint.example/p",
+		"k1": part2.b.Ck1,
+		"lnurlcash": map[string]any{"mintPubkey": part2.mintPubkey,
+			"fees": map[string]int{"base_msat": 0, "ppm": 0}},
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	// the right key under a signature that opens nothing is not the note
-	forged := mustCk1(t, part2.a.Ck1)
-	forged[40] ^= 0xff
-	var payload [96]byte
-	copy(payload[:], forged)
-	if _, err := lnurlcash.ParseNoteInfo(answer(lnurlcash.EncodeCk1(payload)), queried, lnurlcash.Policy{}); !errors.As(err, &protocol) {
-		t.Errorf("a ck1 naming the note under a broken signature was accepted as the echo: %v", err)
+	info, err := lnurlcash.ParseNoteInfo(body, queried, lnurlcash.Policy{})
+	if err != nil || info.K1 != part2.a.Ck1 || info.MaxWithdrawableMsat != 21000 {
+		t.Fatalf("lookup did not keep the local spend and live value: %v", err)
 	}
 }
 
@@ -526,7 +524,7 @@ func TestTellsTheFiveEncodingsApart(t *testing.T) {
 func TestAmountBearingCs1Boundaries(t *testing.T) {
 	var signature [65]byte
 	for _, amount := range []int64{0, 1, 99, 100, 21_000, 1<<63 - 1} {
-		encoded, err := lnurlcash.EncodeCs1WithAmount(amount, signature)
+		encoded, err := lnurlcash.EncodeCs1WithAmount(amount, signature, 1800000000)
 		if err != nil {
 			t.Fatalf("encode %d msat: %v", amount, err)
 		}
@@ -618,6 +616,15 @@ func capture(t *testing.T, body map[string]any) (string, *captured) {
 	seen := &captured{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		seen.mu.Lock()
+		if r.Method == http.MethodPost {
+			if err := r.ParseForm(); err != nil {
+				t.Error(err)
+			}
+			if r.URL.RawQuery != "" {
+				t.Error("a swap leaked form parameters to the URL")
+			}
+			r.URL.RawQuery = r.PostForm.Encode()
+		}
 		seen.urls = append(seen.urls, r.URL)
 		seen.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
@@ -637,7 +644,9 @@ func TestTheClientTakesPart2NotesEndToEnd(t *testing.T) {
 		base, seen := capture(t, map[string]any{
 			"tag": "withdrawRequest", "callback": "https://mint.example/w/cb",
 			"minWithdrawable": 21000, "maxWithdrawable": 21000,
-			"mintPubkey": part2.mintPubkey, "c": part2.cs1,
+			"payLink": "https://mint.example/p",
+			"lnurlcash": map[string]any{"mintPubkey": part2.mintPubkey, "c": part2.cs1,
+				"fees": map[string]int{"base_msat": 0, "ppm": 0}},
 		})
 		lookup, _ := lnurlcash.NoteLookupOf(part2.a.Ck1)
 		info, err := client.FetchNoteInfoByHash(background, base+"/w", lookup)
@@ -659,7 +668,7 @@ func TestTheClientTakesPart2NotesEndToEnd(t *testing.T) {
 	})
 
 	t.Run("mutations", func(t *testing.T) {
-		base, seen := capture(t, map[string]any{"status": "OK", "c": part2.cs1, "c2": part2.cs1})
+		base, seen := capture(t, map[string]any{"status": "OK", "c": []string{part2.cs1, part2.cs1}})
 		rotated, err := client.RotateNoteWithHash(background, base+"/w/cb", part2.a.Ck1, part2.b.Cp1)
 		if err != nil {
 			t.Fatal(err)
@@ -674,26 +683,28 @@ func TestTheClientTakesPart2NotesEndToEnd(t *testing.T) {
 			t.Fatal(err)
 		}
 		requests := seen.all()
-		if q := requests[0].Query(); q.Get("k1") != part2.a.Ck1 || q.Get("p1") != part2.b.Cp1 {
+		if q := requests[0].Query(); q.Get("k1") != part2.a.Ck1 || q.Get("p") != part2.b.Cp1 {
 			t.Errorf("rotate sent %v", q)
 		}
-		if q := requests[1].Query(); q.Get("p1") != part2.b.Cp1 || q.Get("p2") != hash || q.Get("amount") != "5000" {
+		if q := requests[1].Query(); q.Get("p") != part2.b.Cp1 || len(q["p"]) != 2 || q["p"][1] != hash || q.Get("amount") != "5000" {
 			t.Errorf("split sent %v", q)
 		}
-		if q := requests[2].Query(); len(q["k1"]) != 2 || q.Get("p1") != part2.c.Cp1 {
+		if q := requests[2].Query(); len(q["k1"]) != 2 || q.Get("p") != part2.c.Cp1 {
 			t.Errorf("merge sent %v", q)
 		}
 	})
 
 	t.Run("mint", func(t *testing.T) {
-		base, seen := capture(t, map[string]any{"pr": "lnbc210n1pjqrstuvwxyz"})
-		if _, err := client.RequestMintInvoiceWithHash(background, base+"/p/cb", 21000, part2.a.Cp1); err != nil {
+		base, seen := capture(t, map[string]any{"pr": "lnbc210n1pjqrstuvwxyz", "lnurlcash": map[string]any{"credit": 21000}})
+		pay := lnurlcash.PayRequest{Callback: base + "/p/cb", WithdrawLink: base + "/w", MinSendableMsat: 1000,
+			MaxSendableMsat: 100000, HasMintFee: true, HasCommentAllowed: true, CommentAllowed: 64}
+		if _, err := client.RequestMintInvoiceWithHash(background, pay, 21000, part2.a.Cp1); err != nil {
 			t.Fatal(err)
 		}
 		if q := seen.all()[0].Query(); q.Get("comment") != part2.a.Cp1 || q.Has("h") {
 			t.Errorf("mint sent %v", q)
 		}
-		if _, err := client.RequestMintInvoiceWithHash(background, base+"/p/cb", 21000, part2.a.Ck1); !errors.Is(err, lnurlcash.ErrRequestRefused) {
+		if _, err := client.RequestMintInvoiceWithHash(background, pay, 21000, part2.a.Ck1); !errors.Is(err, lnurlcash.ErrRequestRefused) {
 			t.Errorf("minting to a ck1 = %v, want refused", err)
 		}
 		if len(seen.all()) != 1 {
@@ -745,28 +756,30 @@ func TestAnUncertifiedCp1OutputIsUnverifiableWhateverThePolicy(t *testing.T) {
 	}
 
 	// The tolerant policy admits an uncertified output named by a bearer h.
-	if _, err := lnurlcash.NewClient().RotateNoteWithHash(ctx(t), callback, part2.a.Ck1, hash); err != nil {
+	tolerant := lnurlcash.NewClient()
+	tolerant.Policy = lnurlcash.Policy{}
+	if _, err := tolerant.RotateNoteWithHash(ctx(t), callback, part2.a.Ck1, hash); err != nil {
 		t.Errorf("an unsigned plain output was refused: %v", err)
 	}
 
-	// Read off the URL, so a request rebuilt from a persisted one - LUD-25's
+	// Read the form body, so a request rebuilt from a persisted one - LUD-25's
 	// byte-identical retry after a restart - is held to the same rule.
 	rotate, err := lnurlcash.RotateRequestWithHash(callback, part2.a.Ck1, part2.b.Cp1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rebuilt := lnurlcash.Request{URL: rotate.URL}
+	rebuilt := lnurlcash.Request{URL: rotate.URL, Method: rotate.Method, Body: rotate.Body}
 	if _, err := lnurlcash.ParseMutation([]byte(`{"status":"OK"}`), rebuilt, lnurlcash.MutationRotate, lnurlcash.Policy{}); !lnurlcash.IsUnverifiable(err) {
 		t.Errorf("a rebuilt request lost the rule: %v", err)
 	}
-	certified := []byte(`{"status":"OK","c":"` + part2.cs1 + `"}`)
+	certified := []byte(`{"status":"OK","c":["` + part2.cs1 + `"]}`)
 	if mutation, err := lnurlcash.ParseMutation(certified, rebuilt, lnurlcash.MutationRotate, lnurlcash.Policy{}); err != nil || mutation.Signature != part2.cs1 {
 		t.Errorf("a certified cp1 output = %q (%v), want its cs1", mutation.Signature, err)
 	}
 }
 
 // A split's change is a note like any other. When it is a cp1 it is owed its
-// cs1 in sig2 exactly as the first output is owed one in sig, and a split that
+// cs1 in the second slot of c, and a split that
 // certifies only the output the caller asked about has left the rest of the
 // value unverifiable.
 func TestACp1ChangeWithoutItsCertificateIsUnverifiable(t *testing.T) {
@@ -774,24 +787,24 @@ func TestACp1ChangeWithoutItsCertificateIsUnverifiable(t *testing.T) {
 	hash, _ := lnurlcash.HashK1(secret(0x11))
 	client := lnurlcash.NewClient()
 
-	firstOnly, _ := capture(t, map[string]any{"status": "OK", "c": part2.cs1})
+	firstOnly, _ := capture(t, map[string]any{"status": "OK", "c": []string{part2.cs1}})
 	_, err := client.SplitNoteWithHash(ctx(t), firstOnly+"/w/cb", []string{part2.a.Ck1}, 5000, hash, part2.b.Cp1)
 	if !lnurlcash.IsUnverifiable(err) {
-		t.Fatalf("a cp1 change with no sig2 = %v, want unverifiable", err)
+		t.Fatalf("a cp1 change with no second certificate = %v, want unverifiable", err)
 	}
-	if !strings.Contains(err.Error(), "change") {
+	if !strings.Contains(err.Error(), "output 2") {
 		t.Errorf("the error does not name the change: %v", err)
 	}
 
-	// The other way round the change is the hash, and a plain change is owed
-	// nothing.
+	// Only an explicit compatibility policy admits an unsigned bearer output.
+	client.Policy = lnurlcash.Policy{}
 	split, err := client.SplitNoteWithHash(ctx(t), firstOnly+"/w/cb", []string{part2.a.Ck1}, 5000, part2.b.Cp1, hash)
 	if err != nil || split.Signature != part2.cs1 || split.ChangeSignature != "" {
 		t.Errorf("a cp1 output with a plain change = %+v (%v)", split, err)
 	}
 
 	// and a split to two keys that certifies both is whole
-	both, _ := capture(t, map[string]any{"status": "OK", "c": part2.cs1, "c2": part2.cs1})
+	both, _ := capture(t, map[string]any{"status": "OK", "c": []string{part2.cs1, part2.cs1}})
 	if _, err := client.SplitNoteWithHash(ctx(t), both+"/w/cb", []string{part2.a.Ck1}, 5000, part2.b.Cp1, part2.c.Cp1); err != nil {
 		t.Errorf("a split certifying both keys was refused: %v", err)
 	}
@@ -837,7 +850,7 @@ func FuzzPart2Decoders(f *testing.F) {
 			t.Errorf("cs1 %q decodes to %x, which encodes differently", value, signature)
 		}
 		if certificate, err := lnurlcash.DecodeCs1WithAmount(value); err == nil {
-			encoded, encodeErr := lnurlcash.EncodeCs1WithAmount(certificate.AmountMsat, certificate.Signature)
+			encoded, encodeErr := lnurlcash.EncodeCs1WithAmount(certificate.AmountMsat, certificate.Signature, certificate.SignedAt)
 			if encodeErr != nil || encoded != canonical {
 				t.Errorf("amount-bearing cs1 %q encodes differently (%v)", value, encodeErr)
 			}

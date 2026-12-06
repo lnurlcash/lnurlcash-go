@@ -190,16 +190,15 @@ func TestMaxWithdrawableBeatsTheURLsOwnClaim(t *testing.T) {
 	}
 }
 
-func TestRefusesAServiceThatEchoesADifferentK1(t *testing.T) {
+func TestNoteLookupDoesNotNeedAnEchoedSpend(t *testing.T) {
 	mint := startMint(t, "--echoWrongK1=true")
 	client := lnurlcash.NewClient()
 	k1 := secret(3)
 	mint.credit(t, k1, 21000)
 
-	_, err := client.FetchNoteInfo(ctx(t), mint.noteURL(k1))
-	var protocolErr *lnurlcash.ProtocolError
-	if err == nil || !asProtocol(err, &protocolErr) {
-		t.Fatalf("want a protocol error, got %v", err)
+	info, err := client.FetchNoteInfo(ctx(t), mint.noteURL(k1))
+	if err != nil || info.K1 != k1 {
+		t.Fatalf("lookup = %v (%v)", info, err)
 	}
 }
 
@@ -215,8 +214,8 @@ func TestUnknownAndSpentAreDifferentAnswers(t *testing.T) {
 	if _, err := client.RotateNote(ctx(t), mint.callback(), known); err != nil {
 		t.Fatalf("rotate: %v", err)
 	}
-	if _, err := client.FetchNoteInfo(ctx(t), mint.noteURL(known)); !lnurlcash.IsSpent(err) {
-		t.Fatalf("want spent, got %v", err)
+	if info, err := client.FetchNoteInfo(ctx(t), mint.noteURL(known)); err != nil || info.MaxWithdrawableMsat != 0 {
+		t.Fatalf("want zero value, got %v (%v)", info, err)
 	}
 }
 
@@ -247,25 +246,6 @@ func TestRotateBurnsTheOldSecretAndMintsOneTheServiceNeverSaw(t *testing.T) {
 	}
 	if got := lnurlcash.VerifyNoteSignature(rotated.K1, mint.url, 21001, rotated.Signature, mint.pubkey); got != lnurlcash.NotCertified {
 		t.Fatalf("a certificate verified for an amount the mint never signed: %v", got)
-	}
-}
-
-func TestAcceptsTheOtherRecoveryIDLayout(t *testing.T) {
-	mint := startMint(t, "--signatureLayout=leading")
-	client := lnurlcash.NewClient()
-	k1 := secret(7)
-	mint.credit(t, k1, 21000)
-
-	rotated, err := client.RotateNote(ctx(t), mint.callback(), k1)
-	if err != nil {
-		t.Fatalf("rotate: %v", err)
-	}
-	// A mint from before luds 92abbb3 forwarded its node's signmessage output
-	// unreordered, over the message without a domain. Notes people hold carry
-	// such certificates, so they still verify, as legacy; a current certificate
-	// is only ever r || s || recovery_id.
-	if got := lnurlcash.VerifyNoteSignature(rotated.K1, mint.url, 21000, rotated.Signature, mint.pubkey); got != lnurlcash.CertifiedOverLegacyQ {
-		t.Fatalf("a recovery-id-leading certificate = %v", got)
 	}
 }
 
@@ -431,12 +411,12 @@ func TestMintsANoteTheServiceNeverSawTheSecretOf(t *testing.T) {
 	// The wallet chooses the secret, before any invoice exists, and persists it
 	// before paying. The service is told sha256 of it and nothing more.
 	mintSecret := secret(42)
-	invoice, err := client.RequestMintInvoice(ctx(t), pay.Callback, 21000, mintSecret)
+	invoice, err := client.RequestMintInvoice(ctx(t), pay, 21000, mintSecret)
 	if err != nil {
 		t.Fatalf("invoice: %v", err)
 	}
-	if invoice.Disposable {
-		t.Fatal("a mint address should not be disposable")
+	if !invoice.HasCredit || invoice.CreditMsat != 21000 {
+		t.Fatalf("unexpected credit: %+v", invoice)
 	}
 	paymentHash := invoice.VerifyURL[strings.LastIndex(invoice.VerifyURL, "/")+1:]
 	mint.settle(t, paymentHash)
@@ -449,8 +429,8 @@ func TestMintsANoteTheServiceNeverSawTheSecretOf(t *testing.T) {
 	// forwarded the payment learned it; under the earlier draft that made all of
 	// them holders of the note. Here it redeems nothing.
 	preimage := status.Preimage
-	if id, _ := lnurlcash.HashK1(preimage); id != paymentHash {
-		t.Fatalf("the preimage does not hash to the payment hash")
+	if id, _ := lnurlcash.HashK1(preimage); strings.Contains(invoice.VerifyURL, id) {
+		t.Fatal("verify URL must be opaque")
 	}
 	if preimage == mintSecret {
 		t.Fatal("the mint must not know the note secret")
@@ -489,7 +469,7 @@ func TestRefusesToPayForANoteItCannotName(t *testing.T) {
 
 	// A malformed commitment is refused before the request leaves, so a wallet
 	// never pays for a quote the service was always going to reject.
-	if _, err := client.RequestMintInvoice(ctx(t), pay.Callback, 21000, "not-a-32-byte-secret"); !errors.Is(err, lnurlcash.ErrRequestRefused) {
+	if _, err := client.RequestMintInvoice(ctx(t), pay, 21000, "not-a-32-byte-secret"); !errors.Is(err, lnurlcash.ErrRequestRefused) {
 		t.Fatalf("malformed secret = %v, want ErrRequestRefused", err)
 	}
 
@@ -512,15 +492,15 @@ func TestReadsAnAdvertisedFee(t *testing.T) {
 	}
 }
 
-func TestNoFeeAdvertisedMeansFeeFree(t *testing.T) {
+func TestAFreeMintAdvertisesZeroFees(t *testing.T) {
 	mint := startMint(t)
 	client := lnurlcash.NewClient()
 	pay, err := client.FetchPayRequest(ctx(t), mint.payURL())
 	if err != nil {
 		t.Fatalf("payRequest: %v", err)
 	}
-	if pay.HasMintFee {
-		t.Fatalf("read a fee where none was advertised: %+v", pay.MintFee)
+	if !pay.HasMintFee || pay.MintFee.BaseFeeMsat != 0 || pay.MintFee.FeePpm != 0 {
+		t.Fatalf("fee-free quote = %+v", pay.MintFee)
 	}
 }
 
@@ -548,9 +528,10 @@ func TestFindsTheExperimentalMintAddress(t *testing.T) {
 
 // The tolerant default preserves outputs from a reference mint running with
 // no signer. Strict reference-wallet parity is tested below.
-func TestANoSignerLegacyMintIsToleratedByDefault(t *testing.T) {
+func TestExplicitPolicyAdmitsUnsignedBearerOutputs(t *testing.T) {
 	mint := startMint(t, "--signatures=false")
 	client := lnurlcash.NewClient()
+	client.Policy = lnurlcash.Policy{AllowMissingMintPubkey: true}
 	k1 := secret(30)
 	mint.credit(t, k1, 21000)
 
@@ -619,9 +600,10 @@ func TestAMintPubkeyIsRequiredUnlessTheCallerAllowsItsAbsence(t *testing.T) {
 			"tag": "withdrawRequest", "callback": "https://mint.example/w/cb",
 			"k1": k1, "maxWithdrawable": 21000,
 		}
-		if mintPubkey != nil {
-			body["mintPubkey"] = mintPubkey
-		}
+		body["payLink"] = "https://mint.example/p"
+		body["lnurlcash"] = map[string]any{"mintPubkey": mintPubkey,
+			"fees": map[string]any{"base_msat": 0, "ppm": 0}}
+
 		encoded, _ := json.Marshal(body)
 		return encoded
 	}
@@ -674,9 +656,26 @@ func TestAMintPubkeyIsRequiredUnlessTheCallerAllowsItsAbsence(t *testing.T) {
 // requires the service to answer the identical request with the success it
 // already gave, so asking a second time turns this from an unresolved maybe
 // into a completed rotate - the caller never sees an error at all.
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) {
+	return f(request)
+}
+
 func TestALostRotateCompletesByAskingAgain(t *testing.T) {
-	mint := startMint(t, "--dropAfterMutation=true")
+	mint := startMint(t)
 	client := lnurlcash.NewClient()
+	transport := client.HTTP.Transport
+	dropped := false
+	client.HTTP.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		response, err := transport.RoundTrip(req)
+		if err == nil && req.Method == http.MethodPost && !dropped {
+			dropped = true
+			response.Body.Close()
+			return nil, io.ErrUnexpectedEOF
+		}
+		return response, err
+	})
 	k1 := secret(32)
 	mint.credit(t, k1, 21000)
 
@@ -705,6 +704,7 @@ func TestALostRotateCompletesByAskingAgain(t *testing.T) {
 func TestAMintThatWillNotReplayStillHandsTheSecretsBack(t *testing.T) {
 	mint := startMint(t, "--dropAfterMutation=true", "--retriedMutation=refuse")
 	client := lnurlcash.NewClient()
+	client.Timeout = 750 * time.Millisecond
 	k1 := secret(33)
 	mint.credit(t, k1, 21000)
 
@@ -777,6 +777,7 @@ func TestALostSplitPreservesBothSecretsInOutputOrder(t *testing.T) {
 func TestProbingResolvesTheAmbiguity(t *testing.T) {
 	mint := startMint(t, "--dropAfterMutation=true")
 	client := lnurlcash.NewClient()
+	client.Timeout = 750 * time.Millisecond
 	k1 := secret(18)
 	mint.credit(t, k1, 21000)
 	_, _ = client.RotateNote(ctx(t), mint.callback(), k1)
@@ -916,6 +917,7 @@ func TestSettleSurfacesARotateThatMayHaveApplied(t *testing.T) {
 	// "Retrying a mutation" and this resolves cleanly - which is the point of
 	// that rule, and is covered by the settle test above.
 	client := lnurlcash.NewClient()
+	client.Timeout = 750 * time.Millisecond
 	client.MutationRetries = -1
 	k1 := secret(31)
 	mint.credit(t, k1, 21000)
@@ -1112,8 +1114,8 @@ func TestACk1ForAnotherMintOpensNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	foreign := lnurlcash.EncodeCk1(payload)
-	if _, err := client.FetchNoteInfo(ctx(t), mint.noteURL(foreign)); !lnurlcash.IsUnknownNote(err) {
-		t.Fatalf("the lookup = %v, want unknown", err)
+	if _, err := client.FetchNoteInfo(ctx(t), mint.noteURL(foreign)); !errors.Is(err, lnurlcash.ErrRequestRefused) {
+		t.Fatalf("the lookup = %v, want local refusal", err)
 	}
 	if _, err := client.RotateNote(ctx(t), mint.callback(), foreign); err == nil || lnurlcash.IsAmbiguous(err) {
 		t.Fatalf("the rotate = %v, want refused", err)

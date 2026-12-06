@@ -5,10 +5,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 )
 
-// Client performs the GETs. It is deliberately thin: everything about the
+// Client performs HTTP requests. It is deliberately thin: everything about the
 // protocol lives in the Request/Parse pairs above, and this only classifies a
 // failure by whether the request could have been processed.
 //
@@ -31,13 +32,12 @@ type Client struct {
 	// Secrets supplies replacement note secrets. Nil means the OS CSPRNG.
 	Secrets SecretSource
 
-	// Policy is what this client insists a service does. The zero value is
-	// the default: an output named by cp1 must come back certified and a
-	// withdrawRequest must publish mintPubkey, while an output named by a
-	// bearer note's hex h need not be.
+	// Policy governs the certificates and mint key required by the client.
+	// NewClient requires a certificate for every swap output. An explicit
+	// zero Policy allows unsigned bearer outputs for compatibility.
 	Policy Policy
 
-	// MutationRetries is how many times to re-send a rotate, split or merge
+	// MutationRetries is how many times to re-send a swap or melt
 	// whose outcome the transport lost.
 	//
 	// LUD-25 requires a service to answer a byte-identical retry with the
@@ -46,10 +46,8 @@ type Client struct {
 	// one that refuses leaves the caller exactly where an un-retried failure
 	// would have.
 	//
-	// Never applied to a melt, which carries pr, is paid out asynchronously and
-	// has no replay guarantee at all. Zero means the DEFAULT of one attempt
-	// beyond the first; use a negative number to turn retrying off entirely,
-	// so the zero value of a bare Client behaves like NewClient.
+	// A melt retries the same invoice under the same policy. Zero means one
+	// attempt beyond the first. Use a negative number to disable retries.
 	MutationRetries int
 }
 
@@ -64,45 +62,11 @@ func (c *Client) mutationRetries() int {
 	return c.MutationRetries
 }
 
-// NewClient returns a Client that retries a mutation deliberately, and whose
-// HTTP transport will not do it behind the client's back.
-//
-// This is the most important thing in this file, and it is worth saying why in
-// full.
-//
-// Every LNURLcash mutation - rotate, split, merge, melt - is an HTTP GET. HTTP
-// considers GET idempotent, so a transport may resend one when a connection
-// fails mid-flight. An LNURLcash mutation is emphatically not idempotent: the
-// first attempt burns the input note.
-//
-// For most of this draft's life that was fatal. A service applied a rotate, the
-// connection dropped, a retrying transport sent it again, and the second
-// attempt got "invalid or already spent k1" - a definitive rejection. The
-// caller concluded nothing had happened and discarded the fresh secret, which
-// was the only copy of the note the service had just minted. The money was
-// gone, and every layer had behaved reasonably.
-//
-// Go's net/http does exactly that resend, under a condition that is easy to
-// miss: it retries an idempotent request when it was sent on a REUSED
-// connection. A client with no Transport of its own uses
-// http.DefaultTransport, whose connection pool is shared process-wide - so
-// whether a mutation was silently retried depended on whether some unrelated
-// code happened to talk to the same host first.
-//
-// LUD-25 closed the hole at the other end: a service MUST now answer a
-// byte-identical rotate, split or merge with the success it already returned,
-// any signatures included. So this client re-sends one whose answer was lost, on
-// purpose and bounded, and a lost answer usually resolves into a completed
-// mutation. See MutationRetries.
-//
-// Keep-alives stay disabled all the same. A deliberate retry this package
-// counts is a different thing from an invisible one it does not, a service that
-// has not caught up still answers the second attempt as already spent, and the
-// cost - a fresh connection per request, for a wallet making a handful of them
-// - is not worth weighing against leaving that to chance with somebody's
-// money.
+// NewClient uses a transport with no implicit retries or redirects. When a
+// response is lost, the client can retry an identical mutation explicitly.
 func NewClient() *Client {
 	return &Client{
+		Policy: Policy{RequireSignatures: true},
 		HTTP: &http.Client{
 			Transport: &http.Transport{
 				DisableKeepAlives: true,
@@ -164,11 +128,20 @@ func (c *Client) do(ctx context.Context, request Request) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.timeout())
 	defer cancel()
 
-	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodGet, request.URL, nil)
+	var bodyReader io.Reader
+	if request.Method == http.MethodPost {
+		bodyReader = strings.NewReader(request.Body)
+	}
+	httpRequest, err := http.NewRequestWithContext(ctx, request.Method, request.URL, bodyReader)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrRequestRefused, err)
 	}
-	response, err := c.httpClient().Do(httpRequest)
+	if request.Method == http.MethodPost {
+		httpRequest.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	}
+	client := *c.httpClient()
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	response, err := client.Do(httpRequest)
 	if err != nil {
 		// Transport failures are ambiguous for a mutating request: the request
 		// may well have arrived, and only the answer was lost.
@@ -244,20 +217,17 @@ func (c *Client) FetchMintAddress(ctx context.Context, rawURL string) (MintAddre
 // refusal its burned inputs would otherwise earn.
 //
 // The same Request goes out each time rather than a rebuilt one. The replay is
-// matched on the notes the k1s open, p1, p2 and amount, so regenerating a
+// matched on the input notes and ordered outputs or the melt invoice, so regenerating a
 // secret between attempts would make the retry a DIFFERENT mutation, and
 // against a service that had already applied the first, a second real burn.
 //
 // Only ambiguity is retried. A definitive refusal is the service's considered
-// answer and asking again cannot improve it. A melt is never retried at all.
+// answer and asking again cannot improve it.
 func (c *Client) mutate(ctx context.Context, request Request, err error, kind MutationKind) (Mutation, error) {
 	if err != nil {
 		return Mutation{}, err
 	}
 	attempts := c.mutationRetries()
-	if kind == MutationMelt {
-		attempts = 0
-	}
 	var lost error
 	for attempt := 0; attempt <= attempts; attempt++ {
 		body, err := c.do(ctx, request)
@@ -269,6 +239,9 @@ func (c *Client) mutate(ctx context.Context, request Request, err error, kind Mu
 			}
 		}
 		if !IsAmbiguous(err) {
+			if lost != nil && !IsUnverifiable(err) {
+				return Mutation{}, lost
+			}
 			return Mutation{}, err
 		}
 		lost = err
@@ -424,8 +397,11 @@ func (c *Client) RequestInvoice(ctx context.Context, payCallback string, amountM
 // Persist mintSecret before paying the invoice this returns. The service only
 // ever learns its hash, so it cannot help reconstruct it, and a paid invoice
 // whose preimage was lost is a note nobody can spend.
-func (c *Client) RequestMintInvoice(ctx context.Context, payCallback string, amountMsat int64, mintSecret string) (Invoice, error) {
-	request, err := MintInvoiceRequest(payCallback, amountMsat, mintSecret)
+func (c *Client) RequestMintInvoice(ctx context.Context, pay PayRequest, amountMsat int64, mintSecret string) (Invoice, error) {
+	if err := checkMintAmount(pay, amountMsat); err != nil {
+		return Invoice{}, err
+	}
+	request, err := MintInvoiceRequest(pay.Callback, amountMsat, mintSecret)
 	if err != nil {
 		return Invoice{}, err
 	}
@@ -433,14 +409,17 @@ func (c *Client) RequestMintInvoice(ctx context.Context, payCallback string, amo
 	if err != nil {
 		return Invoice{}, err
 	}
-	return ParseInvoice(body, amountMsat)
+	return ParseMintInvoice(body, amountMsat, pay.MintFee)
 }
 
 // RequestMintInvoiceWithHash asks for an invoice that mints to an output the
 // caller names: a bearer note's hex h, or a cp1, which goes as the comment
 // alone. See MintInvoiceRequestWithHash.
-func (c *Client) RequestMintInvoiceWithHash(ctx context.Context, payCallback string, amountMsat int64, h string) (Invoice, error) {
-	request, err := MintInvoiceRequestWithHash(payCallback, amountMsat, h)
+func (c *Client) RequestMintInvoiceWithHash(ctx context.Context, pay PayRequest, amountMsat int64, h string) (Invoice, error) {
+	if err := checkMintAmount(pay, amountMsat); err != nil {
+		return Invoice{}, err
+	}
+	request, err := MintInvoiceRequestWithHash(pay.Callback, amountMsat, h)
 	if err != nil {
 		return Invoice{}, err
 	}
@@ -448,7 +427,27 @@ func (c *Client) RequestMintInvoiceWithHash(ctx context.Context, payCallback str
 	if err != nil {
 		return Invoice{}, err
 	}
-	return ParseInvoice(body, amountMsat)
+	return ParseMintInvoice(body, amountMsat, pay.MintFee)
+}
+
+func checkMintAmount(pay PayRequest, amountMsat int64) error {
+	if !pay.NamesMintOutput() || !pay.HasMintFee {
+		return fmt.Errorf("%w: the payRequest must advertise minting and a valid fee schedule", ErrRequestRefused)
+	}
+	if amountMsat < pay.MinSendableMsat || amountMsat > pay.MaxSendableMsat ||
+		amountMsat > maxSafeInteger || ApplyMintFee(amountMsat, pay.MintFee) < 1000 {
+		return fmt.Errorf("%w: the requested amount cannot mint a note", ErrRequestRefused)
+	}
+	return nil
+}
+
+// FetchMeltStatus polls the opaque verify URL for a melt's settlement state.
+func (c *Client) FetchMeltStatus(ctx context.Context, verifyURL string) (MeltState, error) {
+	body, err := c.do(ctx, Request{URL: verifyURL})
+	if err != nil {
+		return "", err
+	}
+	return ParseMeltVerify(body)
 }
 
 // FetchInvoiceStatus polls a LUD-21 verify URL.
@@ -482,10 +481,12 @@ const (
 // ProbeBurnedNote answers, after an ambiguous mutation, whether the burn
 // actually happened.
 func (c *Client) ProbeBurnedNote(ctx context.Context, noteURL string) NoteFate {
-	_, err := c.FetchNoteInfo(ctx, noteURL)
+	info, err := c.FetchNoteInfo(ctx, noteURL)
 	switch {
-	case err == nil:
+	case err == nil && info.MaxWithdrawableMsat > 0:
 		return NoteLive
+	case err == nil:
+		return NoteGone
 	case IsSpent(err), IsUnknownNote(err):
 		return NoteGone
 	default:

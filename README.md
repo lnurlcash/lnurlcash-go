@@ -9,78 +9,29 @@ go get github.com/lnurlcash/lnurlcash-go
 
 Early `0.x`, tracking a **draft** spec. Pin an exact version.
 
-## Read this before you use any LNURLcash client in Go
+## Wire protocol and settlement
 
-Every LNURLcash mutation — rotate, split, merge, melt — is an HTTP **GET**.
-HTTP considers GET idempotent, so a transport may resend one when a connection
-fails mid-flight. An LNURLcash mutation is emphatically *not* idempotent: the
-first attempt burns the input note.
+This branch tracks LUD-25 and LUD-26 at `b071263`, with conformance 0.19.0.
+Note lookups send the public `p` reference. Swaps send a form POST with
+every spend in a `k1` field and every output in a `p` field. Each output
+before the last has an `amount`; the last receives the remainder. Successful
+swaps return ordered certificates in `c`.
 
-For most of this draft's life that was fatal. A service applied a rotate, the
-connection dropped, a retrying transport sent it again, and the second attempt
-got `"invalid or already spent k1"` — a **definitive rejection**. The caller
-concluded nothing had happened and discarded the fresh secret, which was the
-only copy of the note the service had just minted.
+`NewClient` requires a certificate for every swap output. If the mint confirms
+a swap without a required certificate, `NewSecrets(err)` carries all fresh
+secrets. Persist them immediately. An explicit zero `Policy` admits unsigned
+bearer outputs for compatibility. Note lookups require a mint signing key
+unless `AllowMissingMintPubkey` is set.
 
-`net/http` does exactly that resend, under a condition that is easy to miss: it
-retries an idempotent request that was sent on a **reused** connection. A
-client with no `Transport` of its own uses `http.DefaultTransport`, whose
-connection pool is shared process-wide — so whether your mutation was silently
-retried depended on whether some unrelated code happened to talk to the same
-host first. This package found it by running against a mock mint that hangs up
-mid-mutation, and failed two tests until the transport changed.
+`MutationRetries` bounds retries of the same swap or melt after a lost answer
+(0 uses one retry and a negative number disables retries). The default
+transport disables implicit retries and redirects. With a custom transport,
+disable its retry mechanism and preserve the full request for replay.
 
-**LUD-25 has since closed the hole at the other end.** A service MUST now
-answer a byte-identical rotate, split or merge with the success it already
-returned, any signatures included, rather than with the already-spent refusal. So
-`Client` re-sends a mutation whose answer was lost — deliberately, bounded, and
-never a melt — and a dropped connection usually resolves into a completed
-mutation instead of an unresolved maybe:
-
-```go
-// the connection dropped after the mint applied this. It completes anyway.
-rotated, err := client.RotateNote(ctx, callback, oldK1)
-```
-
-`MutationRetries` sets how many extra attempts (zero means the default of one;
-negative turns it off). Only rotate, split and merge — never a melt, which
-carries `pr`, is paid asynchronously and has no replay guarantee — and only an
-ambiguous failure, never a refusal the service actually considered. The
-re-sent request is byte-identical: the replay is matched on the notes the
-`k1`s open, `p1`, `p2` and `amount`, and a fresh secret would make it a
-different mutation.
-
-`NewClient` still sets `DisableKeepAlives`. A deliberate retry this package
-counts is a different thing from an invisible one it does not, a service that
-has not caught up still answers the second attempt as already spent, and a
-fresh connection per request is not a cost worth weighing against leaving that
-to chance. **If you supply your own `*http.Client`, do the same.**
-
-## Certificates
-
-LUD-25 has a mint certify every note it issues with a `cs1` over the note's
-`hex(Q)` and value, a bearer note included. It is a SHOULD, and a mint with no
-signer omits it, so a mutation to an output named by a bearer note's hex `h`
-may come back uncertified: this package accepts that by default and passes
-through any certificate it receives.
-
-An output named by a `cp1` is owed its `cs1`, always, and no `Policy` waives
-it: offline verification is the reason to name a note that way. A mutation to
-one that the service confirms without it returns `*UnverifiableError`, which
-**carries the fresh secrets**, because the mutation landed and the note it
-minted is real. Read them with `NewSecrets` and persist them before anything
-else. The `*WithHash` calls have none to carry: you named the output, so you
-already hold what spends it.
-
-`ParseNoteInfo` still refuses a `withdrawRequest` publishing no valid
-`mintPubkey`, because that key is what a `cs1` verifies against.
-
-The zero `Policy` is the default. Two fields move it:
-
-- `RequireSignatures: true` demands a certificate for an output named by a
-  bearer `h` too.
-- `AllowMissingMintPubkey: true` admits a mint that publishes no `mintPubkey`.
-  Nothing it issues can then be verified offline.
+A melt uses a GET carrying `pr`. Use the advertised withdrawal bounds to
+choose the invoice amount. A whole-sat invoice can melt a note with a
+millisatoshi remainder, which the mint keeps. After `OK`, poll the
+receipt's verification URL with `FetchMeltStatus` until it settles or fails.
 
 ## Usage
 
@@ -124,23 +75,24 @@ Everything about the protocol is a `Request`/`Parse` pair with no I/O in it:
 
 ```go
 request, err := lnurlcash.RotateRequest(callback, k1, freshSecret)
-// request.URL to GET, request.NewSecrets to persist FIRST
-body, err := yourTransport(request.URL)
+// Send the form body with Content-Type: application/x-www-form-urlencoded.
+body, err := yourTransport(request.Method, request.URL, request.Body)
 mutation, err := lnurlcash.ParseMutation(body, request, lnurlcash.MutationRotate, lnurlcash.Policy{})
 ```
 
-`ParseMutation` takes the whole `Request` back. Its URL records which outputs
-were `cp1` keys, and so which are owed a certificate, which means a
-`Request{URL, NewSecrets}` rebuilt from what you persisted is read the same way.
+`ParseMutation` reads the output references from the request's form body.
+When staging a swap for replay, persist its method, URL, body and fresh
+secrets together.
 
-`Client` is a thin loop over exactly these. If you use them directly, the
-retry warning above is yours to honour.
+To mint, pass the parsed `PayRequest` to `RequestMintInvoice` or
+`RequestMintInvoiceWithHash`. The invoice's `CreditMsat` is the quoted
+note value. Persist the note's spend before paying the invoice.
 
 ## The other three things that will cost you money
 
 **Never let the service generate a replacement secret.** On rotate, split and
 merge this package draws a fresh 32-byte preimage and discloses only its
-`h = sha256(preimage)`, as `p1` (and `p2`). A service-issued replacement has,
+`h = sha256(preimage)`, as `p`. A service-issued replacement has,
 structurally, been seen by that service.
 
 **A melt's success means "in flight", not "spent".** The service pays
@@ -204,8 +156,8 @@ Below `S`, keys follow BIP-44's `account'/chain/index` layout, with a third
 chain for keys that may be shared:
 
 ```
-S/a'/0/i       wallet: every note the wallet mints, rotates or merges into, a split's p1
-S/a'/1/i       change: a split's p2
+S/a'/0/i       wallet: every note the wallet mints, rotates or merges into, a split's first output
+S/a'/1/i       change: a split's change
 S/a'/2/n'      share n, exported as its cx1
 S/a'/2/n'/i    note i of share n, credited by the mint
 ```
@@ -287,12 +239,9 @@ alone, `DeriveNotePubkey(cx1, i)`, and cannot spend any of them. The 64-byte
 `x(P) || chainCode` shape of 0.2.x is `DecodeLegacyCx1`'s; `DecodeCx1` refuses
 it, as LUD-26 mints do.
 
-Certificates travel as `c` (`c2` for a split's change), and a certified note
-URL as `&c=<cs1>`. The earlier `sig`, `sig2` and `&sig=` are still read, never
-written; the registration-proof request parameter stays `sig`. A payRequest's
-internal-transfer hint is the `text/cpub` metadata entry (formerly `text/xpub`);
-this module does not parse payRequest metadata, so a caller reading it should
-accept both.
+Swap certificates travel in the ordered `c` array. A certified note URL
+carries `&c=<cs1>`. An older URL's `&sig=` is still readable. The registration
+proof's request field remains `sig`.
 
 All-zero `aux_rand` makes a `ck1` a deterministic function of the key and the
 domain, so seed recovery reproduces it byte for byte. `ck1`s signed before
@@ -310,9 +259,10 @@ reported as `Unevaluated`. The mint judges its witness, and its time claim
 against its own clock (`CheckTimeClaim` predicts the answer).
 
 A certificate, `cs1…`, carries the amount in its prefix by BOLT 11 amount
-rules and signs `LNURLcash:<domain>:<amount_msat>:<hex(Q)>`, so it vouches for
+rules and signs `LNURLcash:<domain>:<amount_msat>:<hex(Q)>:<t>`, so it vouches for
 a note at the one mint on that domain and nowhere else. The amount in the
-prefix must be the one signed, and the recovery id (0 to 3) comes last. A
+prefix must be the one signed. The recovery ID (0 to 3) precedes the
+four-byte timestamp. A
 recipient checks a note offline from its URL alone:
 
 ```go
@@ -322,10 +272,8 @@ certified = lnurlcash.VerifyNoteSignature(k1, noteURL, amountMsat, cs1, mintPubk
 ```
 
 `VerifyNoteSignature` returns a `Certification`: `CertifiedOverQ`, as LUD-25
-specifies; `CertifiedOverLegacyQ` for a certificate over `hex(Q)` with no
-domain, as mints signed before luds `92abbb3`, which proves issuance but not
-at which of the key's mints (a mint should re-issue `c` on the next
-informational GET); `CertifiedOverHash` for a bearer note certified over its
+specifies; `CertifiedOverLegacyQ` for a certificate over `hex(Q)` from before timed
+certificates; `CertifiedOverHash` for a bearer note certified over its
 `h` by a mint from before notes were keyed by `Q`; or `NotCertified`. It
 checks that `k1` opens its note at the URL's domain first.
 `VerifyNoteSignatureHash` takes a bearer note's `h` instead, and
@@ -336,24 +284,24 @@ messages, from raw hex too and in either recovery-id layout. A certificate
 proves issuance, not that the note is still outstanding: rotate a received
 note once online.
 
-`EncodeCs1WithAmount`, `DecodeCs1WithAmount` and `IsCs1WithAmount` are the
+`EncodeCs1WithAmount(amountMsat, signature, signedAt)`, `DecodeCs1WithAmount` and `IsCs1WithAmount` are the
 current wire API; the fixed-prefix `EncodeCs1`, `DecodeCs1` and `IsCs1` remain
 for legacy certificates, and `DecodeAnyCs1` and `IsAnyCs1` accept either.
 
 On the wire, a spend goes anywhere a `k1` does. An output, a `cp1` or a
-bearer `h`, goes as `p1`/`p2` on a rotate, split or merge, as `p` on a lookup,
+bearer `h`, goes as `p` in the form body of a swap, as `p` on a lookup,
 and as the comment on a mint invoice (a bearer `h` also as `h`, for mints that
 took that parameter first). A `cp1` whose key is not a curve point is refused
 before anything is sent.
 
 A share registers a Lightning Address by signing with its own key, the private
 key at `S/a'/2/n'` (`DeriveShareNode`). The proof is a raw 64-byte BIP-340
-signature over `sha256` of one of:
+signature over a BIP-340 tagged hash:
 
 ```
-register    LNURLcash:register:<domain>:<username>:<cx1>
-update      LNURLcash:update:<domain>:<username>:<new cx1>
-unregister  LNURLcash:unregister:<domain>:<username>
+register    tag LNURLcash/register    message <domain>:<username>:<cx1>
+update      tag LNURLcash/update      message <domain>:<username>:<new cx1>
+unregister  tag LNURLcash/unregister  message <domain>:<username>
 ```
 
 `SignAddressProof(shareKey, action, domain, username, cx1)` signs it, with
@@ -370,11 +318,8 @@ builds the callback request and `ParseInternalTransfer` reads the answer.
 `amountMsat` must be the note's full value, and the request is refused before
 anything is sent unless the address's `withdrawLink` is on the note's domain.
 
-A mint advertises LUD-26's address fee as the third value of `Mint fees`:
-`Mint fees: <base_fee_msat>,<fee_ppm>,<address_fee_msat>`, read into
-`MintFee.AddressFeeMsat` (with `HasAddressFee`). The token may sit anywhere in
-the `text/plain` entry and its values end at whitespace, so `Mint fees: 0,0,21000`
-is an address fee alone and `Mint fees: 1000 , 2000` is no fee.
+Minting fees come from `lnurlcash.fees` (`base_msat` and `ppm`).
+Address registration quotes its fee in the returned invoice.
 
 About the key-path tree:
 
