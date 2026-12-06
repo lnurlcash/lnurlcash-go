@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -19,17 +20,12 @@ import (
 // back. A caller with its own HTTP stack needs nothing else; Client is a thin
 // loop over exactly these.
 
-// Request is one GET, and the secrets whose loss would destroy money.
-//
-// For a rotate, split or merge, ParseMutation wants the whole Request back:
-// the URL records which outputs were named by cp1, and so which are owed a
-// certificate.
+// Request describes the exact HTTP request. An empty Method means GET.
+// Keep Body and the fresh output secrets together when persisting a swap.
 type Request struct {
-	URL string
-	// NewSecrets are the fresh wallet-generated bearer preimages this request
-	// disclosed the hashes of. If the outcome turns out to be unknown they may
-	// be the only copies of notes the service has already minted, so persist
-	// them before performing the GET.
+	URL        string
+	Method     string
+	Body       string
 	NewSecrets []string
 }
 
@@ -112,6 +108,8 @@ type WithdrawInfo struct {
 	// cs1 over hex(Q) and the note's value, or empty when it gave none. Passed
 	// through as sent; VerifyNoteSignature is the check.
 	Signature string
+	Fees      MintFee
+	PayLink   string
 }
 
 // MintAddress is the experimental withdraw-side discovery response.
@@ -190,7 +188,12 @@ const MintCommentLength = 64
 // predates the comment spelling, and a service without the comment capacity has
 // nowhere to put the commitment.
 func (p PayRequest) NamesMintOutput() bool {
-	return p.HasCommentAllowed && p.CommentAllowed >= MintCommentLength
+	return p.WithdrawLink != "" && p.HasCommentAllowed && p.CommentAllowed >= MintCommentLength
+}
+
+// IsLightningAddress reports whether the payRequest advertises a registered address.
+func (p PayRequest) IsLightningAddress() bool {
+	return p.WithdrawLink != "" && !p.HasCommentAllowed
 }
 
 // Invoice is a payRequest callback's answer.
@@ -199,18 +202,21 @@ type Invoice struct {
 	VerifyURL string
 	// Disposable follows LUD-11: absent on the wire MUST be read as true.
 	Disposable bool
+	CreditMsat int64
+	HasCredit  bool
 }
 
 // InvoiceStatus is a LUD-21 verify answer.
 type InvoiceStatus struct {
 	Settled bool
-	// Preimage, for LNURLcash, IS the bearer note's spend secret. Rotate at once.
+	// Preimage proves payment of the Lightning invoice.
 	Preimage string
 	PR       string
 }
 
 // Mutation is a mutating callback's answer.
 type Mutation struct {
+	Certificates []string
 	// Signature is c, the cs1 certificate over the output's hex(Q). For an
 	// output named by cp1 it is never empty: ParseMutation refuses the answer
 	// without it. For one named by a bearer note's hex h it is empty only when
@@ -334,113 +340,33 @@ func msat(body map[string]any, key string) (int64, bool) {
 
 // ---- the informational GET ----
 
-// NoteInfoRequest builds the LUD-03 informational GET. It never burns, rotates
-// or alters the note.
-//
-// c (or the legacy sig) is stripped before the request: it is only meaningful to a holder
-// inspecting the note locally, since the service already knows what it signed.
-// k1 and amount are left as they are.
+// NoteInfoRequest builds a private informational GET from a note URL.
 func NoteInfoRequest(noteURL string) (Request, error) {
-	parsed, err := url.Parse(noteURL)
+	k1 := NoteK1(noteURL)
+	if _, err := VerifySpend(k1, noteURL); err != nil {
+		return Request{}, fmt.Errorf("%w: the note does not open at this mint", ErrRequestRefused)
+	}
+	lookup, err := NoteLookupOf(k1)
 	if err != nil {
+		return Request{}, err
+	}
+	rawURL := BuildNoteInfoURLByHash(noteURL, lookup)
+	if rawURL == "" {
 		return Request{}, fmt.Errorf("%w: that note URL does not parse", ErrRequestRefused)
 	}
-	pairs := parseOrdered(parsed.RawQuery)
-	kept := pairs[:0]
-	for _, pair := range pairs {
-		// c is the certificate; sig is the legacy name of it
-		if pair[0] != "c" && pair[0] != "sig" {
-			kept = append(kept, pair)
-		}
-	}
-	parsed.RawQuery = encodePairs(kept)
-	return Request{URL: parsed.String()}, nil
+	return Request{URL: rawURL}, nil
 }
 
-// ParseNoteInfo reads an informational GET's answer.
+// ParseNoteInfo reads a private lookup and returns the original caller-held spend.
 func ParseNoteInfo(body []byte, queriedURL string, policy Policy) (WithdrawInfo, error) {
-	parsed, err := decode(body)
-	if err != nil {
-		return WithdrawInfo{}, err
+	info, err := ParseNoteInfoByHash(body, policy)
+	if err == nil {
+		info.K1 = NoteK1(queriedURL)
 	}
-	if err := rejectError(parsed); err != nil {
-		var service *ServiceError
-		_ = asService(err, &service)
-		return WithdrawInfo{}, classifyNoteError(service.Reason)
-	}
-	invalid := &ProtocolError{Detail: "not a withdrawRequest (unexpected response)"}
-	if str(parsed, "tag") != "withdrawRequest" {
-		return WithdrawInfo{}, invalid
-	}
-	callback, k1 := str(parsed, "callback"), str(parsed, "k1")
-	maximum, ok := msat(parsed, "maxWithdrawable")
-	if callback == "" || k1 == "" || !ok || maximum < 0 {
-		return WithdrawInfo{}, invalid
-	}
-	minimum := int64(0)
-	if _, present := parsed["minWithdrawable"]; present && parsed["minWithdrawable"] != nil {
-		minimum, ok = msat(parsed, "minWithdrawable")
-		if !ok || minimum < 0 || minimum > maximum {
-			return WithdrawInfo{}, invalid
-		}
-	}
-	// Spec MUST: the response's k1 is the echoed spend itself, never a derived
-	// or opaque id. A service returning something else for the k1 it was queried
-	// with is non-compliant - or the note was rotated by somebody else, which
-	// matters more.
-	if queried := NoteK1(queriedURL); queried != "" && !sameNote(k1, queried, queriedURL) {
-		return WithdrawInfo{}, &ProtocolError{
-			Detail: "the service echoed back a different k1 than was queried - the note may have been redeemed elsewhere, or the service isn't spec-compliant",
-		}
-	}
-	mintPubkey := str(parsed, "mintPubkey")
-	// Separate from the shape check above, and separately worded: this response
-	// IS a withdrawRequest, it just describes a note nobody can check offline.
-	// Saying "not a withdrawRequest" would send a caller after the wrong fault.
-	if policy.RequireMintPubkey() && !IsCompressedPubkey(mintPubkey) {
-		detail := "this service published a mintPubkey that is not a 33-byte compressed secp256k1 key"
-		if mintPubkey == "" {
-			detail = "this service publishes no mintPubkey, so its notes cannot be verified offline (LUD-25 requires one)"
-		}
-		return WithdrawInfo{}, &ProtocolError{Detail: detail}
-	}
-	return WithdrawInfo{
-		Callback:            callback,
-		K1:                  strings.ToLower(k1),
-		MaxWithdrawableMsat: maximum,
-		MinWithdrawableMsat: minimum,
-		DefaultDescription:  str(parsed, "defaultDescription"),
-		MintPubkey:          strings.ToLower(strings.TrimSpace(mintPubkey)),
-		Signature:           certificate(parsed, "c", "sig"),
-	}, nil
+	return info, err
 }
 
-// sameNote reports whether two k1s name one note at the mint noteURL is on.
-// Exact spelling is preferred. A different spelling is the same note only when
-// both open the same Q there: one note may have several valid spends (a short
-// form and its cw1, another leaf, an older ck1), but a ck1 that does not
-// verify for this mint names nothing a wallet should hold. A k1 that is no
-// spend at all still has to come back as the same string.
-func sameNote(a, b, noteURL string) bool {
-	if strings.EqualFold(strings.TrimSpace(a), strings.TrimSpace(b)) {
-		return true
-	}
-	spendA, errA := VerifySpend(strings.ToLower(strings.TrimSpace(a)), noteURL)
-	spendB, errB := VerifySpend(strings.ToLower(strings.TrimSpace(b)), noteURL)
-	return errA == nil && errB == nil && spendA.OutputKey == spendB.OutputKey
-}
-
-// ParseNoteInfoByHash reads the same response, for a lookup that named the
-// note by its cp1 or a bearer note's hex h.
-//
-// Differs from ParseNoteInfo in exactly two places, both because there was no
-// secret in the request: k1 is not required in the response, and there is no
-// echo to check against. Everything else - the shape, and the mintPubkey the
-// Policy requires by default - is enforced identically, because a note nobody
-// can verify offline is no more acceptable when it was looked up privately.
-//
-// K1 on the returned value is empty: a conforming service has nothing to echo
-// when the request never named a secret, and the caller already holds it.
+// ParseNoteInfoByHash reads a withdrawRequest requested with a public p.
 func ParseNoteInfoByHash(body []byte, policy Policy) (WithdrawInfo, error) {
 	parsed, err := decode(body)
 	if err != nil {
@@ -452,28 +378,33 @@ func ParseNoteInfoByHash(body []byte, policy Policy) (WithdrawInfo, error) {
 		return WithdrawInfo{}, classifyNoteError(service.Reason)
 	}
 	invalid := &ProtocolError{Detail: "not a withdrawRequest (unexpected response)"}
-	if str(parsed, "tag") != "withdrawRequest" {
-		return WithdrawInfo{}, invalid
-	}
 	callback := str(parsed, "callback")
 	maximum, ok := msat(parsed, "maxWithdrawable")
-	if callback == "" || !ok || maximum < 0 {
+	if str(parsed, "tag") != "withdrawRequest" || callback == "" || !ok || maximum < 0 || maximum > maxSafeInteger {
 		return WithdrawInfo{}, invalid
 	}
 	minimum := int64(0)
-	if _, present := parsed["minWithdrawable"]; present && parsed["minWithdrawable"] != nil {
+	if parsed["minWithdrawable"] != nil {
 		minimum, ok = msat(parsed, "minWithdrawable")
 		if !ok || minimum < 0 || minimum > maximum {
 			return WithdrawInfo{}, invalid
 		}
 	}
-	mintPubkey := str(parsed, "mintPubkey")
+	cash, ok := parsed["lnurlcash"].(map[string]any)
+	if !ok {
+		return WithdrawInfo{}, &ProtocolError{Detail: "the withdrawRequest has no lnurlcash object"}
+	}
+	mintPubkey := str(cash, "mintPubkey")
 	if policy.RequireMintPubkey() && !IsCompressedPubkey(mintPubkey) {
-		detail := "this service published a mintPubkey that is not a 33-byte compressed secp256k1 key"
-		if mintPubkey == "" {
-			detail = "this service publishes no mintPubkey, so its notes cannot be verified offline (LUD-25 requires one)"
-		}
-		return WithdrawInfo{}, &ProtocolError{Detail: detail}
+		return WithdrawInfo{}, &ProtocolError{Detail: "the note has no valid lnurlcash.mintPubkey"}
+	}
+	fees, ok := ParseFees(cash)
+	if !ok {
+		return WithdrawInfo{}, &ProtocolError{Detail: "the note has no valid lnurlcash.fees"}
+	}
+	payLink := str(parsed, "payLink")
+	if !IsAllowedServiceURL(payLink) {
+		return WithdrawInfo{}, &ProtocolError{Detail: "the note has no valid payLink"}
 	}
 	return WithdrawInfo{
 		Callback:            callback,
@@ -481,7 +412,9 @@ func ParseNoteInfoByHash(body []byte, policy Policy) (WithdrawInfo, error) {
 		MinWithdrawableMsat: minimum,
 		DefaultDescription:  str(parsed, "defaultDescription"),
 		MintPubkey:          strings.ToLower(strings.TrimSpace(mintPubkey)),
-		Signature:           certificate(parsed, "c", "sig"),
+		Signature:           str(cash, "c"),
+		Fees:                fees,
+		PayLink:             payLink,
 	}, nil
 }
 
@@ -553,7 +486,8 @@ func ParseMintAddress(body []byte) (MintAddress, error) {
 func InternalTransferRequest(payRequest PayRequest, noteDomain, k1 string, amountMsat int64) (Request, error) {
 	payee, payeeErr := SpendDomainOf(payRequest.WithdrawLink)
 	note, noteErr := SpendDomainOf(noteDomain)
-	if payRequest.WithdrawLink == "" || payeeErr != nil || noteErr != nil || payee != note {
+	recipient, callbackErr := SpendDomainOf(payRequest.Callback)
+	if !payRequest.IsLightningAddress() || payeeErr != nil || noteErr != nil || callbackErr != nil || payee != note || recipient != note {
 		return Request{}, fmt.Errorf("%w: that Lightning Address is not at the note's mint, so the note cannot be sent to it - pay it over Lightning instead", ErrRequestRefused)
 	}
 	if amountMsat < payRequest.MinSendableMsat || amountMsat > payRequest.MaxSendableMsat {
@@ -563,11 +497,7 @@ func InternalTransferRequest(payRequest PayRequest, noteDomain, k1 string, amoun
 	if _, err := DecodeSpend(strings.ToLower(k1)); err != nil {
 		return Request{}, fmt.Errorf("%w: that k1 is no spend", ErrRequestRefused)
 	}
-	built, err := callbackURL(payRequest.Callback, [][2]string{{"amount", strconv.FormatInt(amountMsat, 10)}, {"k1", k1}})
-	if err != nil {
-		return Request{}, err
-	}
-	return Request{URL: built}, nil
+	return formRequest(payRequest.Callback, [][2]string{{"amount", strconv.FormatInt(amountMsat, 10)}, {"k1", k1}})
 }
 
 // ParseInternalTransfer reads the answer to an InternalTransferRequest. Anything
@@ -611,79 +541,79 @@ func callbackURL(callback string, params [][2]string) (string, error) {
 	return withParams(callback, params)
 }
 
-// MeltRequest burns a single note; the service pays pr of exactly its value.
-// Merge several notes first to melt them together - LUD-25 dropped multi-k1
-// melt.
-//
-// A confirmation means the payment is IN FLIGHT, not that the note is spent.
-// The service pays asynchronously and only finalises the burn once the payment
-// settles, restoring the note if it fails - so a melt failure is never reported
-// through this call, only observed as the note becoming spendable again.
+// MeltRequest asks the service to spend a single note over Lightning.
 func MeltRequest(callback, k1, pr string) (Request, error) {
-	built, err := callbackURL(callback, [][2]string{{"k1", k1}, {"pr", strings.TrimSpace(pr)}})
+	if _, err := DecodeSpend(k1); err != nil {
+		return Request{}, fmt.Errorf("%w: a melt requires one valid spend", ErrRequestRefused)
+	}
+	built, err := callbackURL(callback, [][2]string{{"k1", strings.TrimSpace(k1)}, {"pr", strings.TrimSpace(pr)}})
 	if err != nil {
 		return Request{}, err
 	}
 	return Request{URL: built}, nil
 }
 
-// outputParam names a mutation's output: p1, or p2 for a split's change, as
-// LUD-25 spells them, whether the value is a cp1 or a bearer note's hex h (its
-// cp1 short form). Mints from before the rename also read h and h2, but every
-// current one reads p1 and p2 for both. The value goes out exactly as given,
-// so a retried request stays byte-identical.
-//
-// A k1 needs no such treatment: a ck1, a cw1 and a bearer preimage all go as
-// k1, and the service tells them apart by shape.
-func outputParam(value string, which int) [2]string {
-	return [2]string{"p" + strconv.Itoa(which), value}
+func formRequest(callback string, params [][2]string) (Request, error) {
+	if !IsAllowedServiceURL(callback) {
+		return Request{}, fmt.Errorf("%w: the service provided an invalid callback URL", ErrRequestRefused)
+	}
+	return Request{URL: callback, Method: http.MethodPost, Body: encodePairs(params)}, nil
 }
 
-// RotateRequestWithHash builds a rotate to an output the caller already names
-// - what a hardware wallet drives, where the secret never enters this process.
-//
-// k1 is any spend, and h a bearer note's hex h or a cp1: a rotate into a key
-// the wallet derived, say, whose public half is all the service ever learns.
+// SwapRequestWithOutputs builds a form-encoded swap. The last output receives the remainder.
+func SwapRequestWithOutputs(callback string, k1s, outputs []string, amountsMsat []int64) (Request, error) {
+	if len(k1s) == 0 || len(outputs) == 0 || len(amountsMsat) != len(outputs)-1 {
+		return Request{}, fmt.Errorf("%w: a swap needs spends and exactly one fewer amount than output", ErrRequestRefused)
+	}
+	seen := make(map[string]bool, len(k1s))
+	params := make([][2]string, 0, len(k1s)+len(outputs)+len(amountsMsat))
+	for _, k1 := range k1s {
+		k1 = strings.TrimSpace(k1)
+		id, err := NoteIDOf(k1)
+		if err != nil || seen[id] {
+			return Request{}, fmt.Errorf("%w: every k1 must open a distinct note", ErrRequestRefused)
+		}
+		seen[id] = true
+		params = append(params, [2]string{"k1", k1})
+	}
+	clear(seen)
+	for index, output := range outputs {
+		output = strings.TrimSpace(output)
+		var id string
+		if key, err := DecodeCp1(strings.ToLower(output)); err == nil {
+			id = fmt.Sprintf("%x", key)
+		} else if bearer, err := BearerNoteID(strings.ToLower(output)); err == nil {
+			id = bearer
+		}
+		if id == "" || seen[id] {
+			return Request{}, fmt.Errorf("%w: every p must name a distinct note as cp1 or a bearer hash", ErrRequestRefused)
+		}
+		seen[id] = true
+		params = append(params, [2]string{"p", output})
+		if index < len(amountsMsat) {
+			amount := amountsMsat[index]
+			if amount <= 0 || amount > maxSafeInteger {
+				return Request{}, fmt.Errorf("%w: every swap amount must be positive whole millisatoshis", ErrRequestRefused)
+			}
+			params = append(params, [2]string{"amount", strconv.FormatInt(amount, 10)})
+		}
+	}
+	return formRequest(callback, params)
+}
+
+// RotateRequestWithHash swaps one spend for a caller-named output.
 func RotateRequestWithHash(callback, k1, h string) (Request, error) {
-	built, err := callbackURL(callback, [][2]string{{"k1", k1}, outputParam(h, 1)})
-	if err != nil {
-		return Request{}, err
-	}
-	return Request{URL: built}, nil
+	return SwapRequestWithOutputs(callback, []string{k1}, []string{h}, nil)
 }
 
-// SplitRequestWithHash builds a split to outputs the caller already names.
-// Either may be a cp1 or a bearer note's hex h, and the two need not match.
+// SplitRequestWithHash swaps spends for a caller-named output and its change.
 func SplitRequestWithHash(callback string, k1s []string, amountMsat int64, h, h2 string) (Request, error) {
-	params := make([][2]string, 0, len(k1s)+3)
-	for _, k1 := range k1s {
-		params = append(params, [2]string{"k1", k1})
-	}
-	params = append(params,
-		[2]string{"amount", strconv.FormatInt(amountMsat, 10)},
-		outputParam(h, 1),
-		outputParam(h2, 2),
-	)
-	built, err := callbackURL(callback, params)
-	if err != nil {
-		return Request{}, err
-	}
-	return Request{URL: built}, nil
+	return SwapRequestWithOutputs(callback, k1s, []string{h, h2}, []int64{amountMsat})
 }
 
-// MergeRequestWithHash builds a merge to an output the caller already names.
-// The inputs may mix any spends, and the output may be a cp1 or a hex h.
+// MergeRequestWithHash swaps spends for one caller-named output.
 func MergeRequestWithHash(callback string, k1s []string, h string) (Request, error) {
-	params := make([][2]string, 0, len(k1s)+1)
-	for _, k1 := range k1s {
-		params = append(params, [2]string{"k1", k1})
-	}
-	params = append(params, outputParam(h, 1))
-	built, err := callbackURL(callback, params)
-	if err != nil {
-		return Request{}, err
-	}
-	return Request{URL: built}, nil
+	return SwapRequestWithOutputs(callback, k1s, []string{h}, nil)
 }
 
 // The generating variants.
@@ -744,7 +674,7 @@ func MergeRequest(callback string, k1s []string, newSecret string) (Request, err
 }
 
 // ParseMutation classifies a mutating callback's response. request is the one
-// the builder returned and the GET was made with.
+// the builder returned, including the form body for a swap.
 //
 // A 200 that does not confirm is an AmbiguousError, not a failure: the service
 // may have applied the mutation and merely failed to say so. The request's
@@ -754,7 +684,7 @@ func MergeRequest(callback string, k1s []string, newSecret string) (Request, err
 // A confirmed rotate, split or merge that owes a certificate and did not
 // return one is an UnverifiableError. An output named by cp1 always owes its
 // cs1; one named by a bearer note's hex h owes it when the Policy asks. Which
-// outputs were cp1 is read off request.URL - see certifiedOutputs.
+// outputs were cp1 is read from the ordered form body.
 func ParseMutation(body []byte, request Request, kind MutationKind, policy Policy) (Mutation, error) {
 	newSecrets := request.NewSecrets
 	parsed, err := decode(body)
@@ -785,92 +715,42 @@ func ParseMutation(body []byte, request Request, kind MutationKind, policy Polic
 			NewSecrets: newSecrets,
 		}
 	}
-	signature, changeSignature := certificate(parsed, "c", "sig"), certificate(parsed, "c2", "sig2")
-	if err := unsignedOutput(request, kind, policy, signature, changeSignature); err != nil {
-		return Mutation{}, err
-	}
-	return Mutation{
-		Signature:       signature,
-		ChangeSignature: changeSignature,
-		PR:              str(parsed, "pr"),
-		VerifyURL:       str(parsed, "verify"),
-	}, nil
-}
-
-// unsignedOutput finds the first output of a confirmed mutation that came back
-// without the certificate its naming is owed, in output order so the error
-// names the one actually missing.
-//
-// An output named by cp1 is owed its cs1 whatever the Policy says. One named
-// by a bearer note's hex h is refused without one only when the caller asked
-// for RequireSignatures. A certificate that is present is passed through
-// either way. A melt mints nothing and owes nothing.
-//
-// The mutation has already landed by the time this is checked - status was OK
-// - so the refusal carries the caller's secrets out with it, or enforcing the
-// spec becomes the thing that loses the money.
-func unsignedOutput(request Request, kind MutationKind, policy Policy, signature, changeSignature string) error {
+	mutation := Mutation{PR: str(parsed, "pr"), VerifyURL: str(parsed, "verify")}
 	if kind == MutationMelt {
-		return nil
+		return mutation, nil
 	}
-	type owed struct {
-		what, signature string
-		cp1             bool
+	var outputs []string
+	for _, pair := range parseOrdered(request.Body) {
+		if pair[0] == "p" {
+			outputs = append(outputs, pair[1])
+		}
 	}
-	cp1Output, cp1Change := certifiedOutputs(request.URL)
-	name := map[MutationKind]string{MutationRotate: "rotate", MutationSplit: "split", MutationMerge: "merge"}[kind]
-	outputs := []owed{{name, signature, cp1Output}}
-	if kind == MutationSplit {
-		outputs = append(outputs, owed{"split's change", changeSignature, cp1Change})
+	if len(outputs) == 0 {
+		count := 1
+		if kind == MutationSplit {
+			count = 2
+		}
+		outputs = make([]string, count)
 	}
-	for _, output := range outputs {
-		switch {
-		case output.signature != "":
-		case output.cp1:
-			return &UnverifiableError{
-				Detail: fmt.Sprintf(
-					"the service confirmed the %s but returned no cs1 certificate for the cp1 note it minted, so that note cannot be verified offline. The note exists - keep its key",
-					output.what,
-				),
-				NewSecrets: request.NewSecrets,
-			}
-		case policy.RequireSignatures:
-			return &UnverifiableError{
-				Detail: fmt.Sprintf(
-					"the service confirmed the %s but returned no signature, so the note it just minted cannot be verified offline. The note exists - keep the secret",
-					output.what,
-				),
+	certificates, _ := parsed["c"].([]any)
+	for index, output := range outputs {
+		var cert string
+		if index < len(certificates) {
+			cert, _ = certificates[index].(string)
+		}
+		if cert == "" && (policy.RequireSignatures || IsCp1(strings.ToLower(output))) {
+			return Mutation{}, &UnverifiableError{
+				Detail:     fmt.Sprintf("the service confirmed the swap but provided no certificate for output %d", index+1),
 				NewSecrets: request.NewSecrets,
 			}
 		}
+		mutation.Certificates = append(mutation.Certificates, cert)
 	}
-	return nil
-}
-
-// certifiedOutputs reports which of a mutation's outputs were named by cp1:
-// p1 names the output and p2 a split's change. A hex h under either, or under
-// the old h and h2 of a request persisted by an earlier version, is a bearer
-// output and owes a certificate only by Policy.
-//
-// Read off the URL rather than kept in a field of its own. The URL is the
-// record of what the service was actually asked to mint, and it is what a
-// wallet persists to make LUD-25's byte-identical retry after a restart - so
-// a Request rebuilt from it is held to the same rule as the one the builder
-// returned, with nothing extra to remember.
-func certifiedOutputs(rawURL string) (output, change bool) {
-	parsed, err := url.Parse(rawURL)
-	if err != nil {
-		return false, false
+	mutation.Signature = mutation.Certificates[0]
+	if len(mutation.Certificates) > 1 {
+		mutation.ChangeSignature = mutation.Certificates[1]
 	}
-	for _, pair := range parseOrdered(parsed.RawQuery) {
-		switch pair[0] {
-		case "p1":
-			output = output || IsCp1(pair[1])
-		case "p2":
-			change = change || IsCp1(pair[1])
-		}
-	}
-	return output, change
+	return mutation, nil
 }
 
 // ---- minting ----
@@ -892,42 +772,36 @@ func ParsePayRequest(body []byte) (PayRequest, error) {
 	if str(parsed, "tag") != "payRequest" || str(parsed, "callback") == "" {
 		return PayRequest{}, &ProtocolError{Detail: "not a payRequest (unexpected response)"}
 	}
-	metadata := str(parsed, "metadata")
 	minSendable, _ := msat(parsed, "minSendable")
 	maxSendable, _ := msat(parsed, "maxSendable")
-	fee, hasFee := ParseMintFee(metadata)
-	// A withdrawLink that is present but not a string is a broken mint, not a
-	// mint without one. Reading it as absent would send the caller down the
-	// well-known fallback and quietly mint against the wrong endpoint.
-	if raw, present := parsed["withdrawLink"]; present {
-		if _, ok := raw.(string); !ok {
-			return PayRequest{}, &ProtocolError{Detail: "the mint's payRequest has an invalid withdrawLink"}
-		}
-	}
-	withdrawLink := str(parsed, "withdrawLink")
 	commentAllowed, hasCommentAllowed := msat(parsed, "commentAllowed")
 	mintToHash, _ := parsed["mintToHash"].(bool)
 	request := PayRequest{
-		Callback:          str(parsed, "callback"),
-		MinSendableMsat:   minSendable,
-		MaxSendableMsat:   maxSendable,
-		Metadata:          metadata,
-		WithdrawLink:      withdrawLink,
-		MintPubkey:        str(parsed, "mintPubkey"),
-		MintFee:           fee,
-		HasMintFee:        hasFee,
-		CommentAllowed:    commentAllowed,
-		HasCommentAllowed: hasCommentAllowed,
-		MintToHash:        mintToHash,
+		Callback: str(parsed, "callback"), Metadata: str(parsed, "metadata"),
+		MinSendableMsat: minSendable, MaxSendableMsat: maxSendable,
+		CommentAllowed: commentAllowed, HasCommentAllowed: hasCommentAllowed,
+		MintToHash: mintToHash,
 	}
-	// LUD-25: minting is comment-bound. A payRequest that advertises a
-	// withdrawLink but no room for the 64-character commitment is offering
-	// something it cannot deliver, and the failure would otherwise land after
-	// the caller had already paid.
-	if withdrawLink != "" && !request.NamesMintOutput() {
-		return PayRequest{}, &ProtocolError{
-			Detail: "this mint offers no room for the required output commitment - it cannot mint",
+	cash, ok := parsed["lnurlcash"].(map[string]any)
+	if !ok {
+		if _, legacy := parsed["withdrawLink"]; legacy {
+			return PayRequest{}, &ProtocolError{Detail: "the payRequest uses the old top-level withdrawLink"}
 		}
+		return request, nil
+	}
+	request.WithdrawLink = str(cash, "withdrawLink")
+	if request.WithdrawLink == "" {
+		return PayRequest{}, &ProtocolError{Detail: "the payRequest has no valid lnurlcash.withdrawLink"}
+	}
+	if hasCommentAllowed && commentAllowed < MintCommentLength {
+		return PayRequest{}, &ProtocolError{Detail: "the mint offers no room for the required output commitment"}
+	}
+	if key := str(cash, "mintPubkey"); IsCompressedPubkey(key) {
+		request.MintPubkey = strings.ToLower(strings.TrimSpace(key))
+	}
+	request.MintFee, request.HasMintFee = ParseFees(cash)
+	if request.NamesMintOutput() && (!request.HasMintFee || request.MintPubkey == "") {
+		return PayRequest{}, &ProtocolError{Detail: "the mint must advertise a signing key and fees"}
 	}
 	return request, nil
 }
@@ -944,34 +818,15 @@ func InvoiceRequest(payCallback string, amountMsat int64) (Request, error) {
 	return Request{URL: built}, nil
 }
 
-// MintInvoiceRequestWithHash asks for a mint invoice, naming the note it will
-// credit: a bearer note's h = sha256(preimage), or a cp1.
-//
-// LUD-25 carries the name as a mandatory LUD-12 comment; for a hex h, the h
-// parameter repeats the identical value for services that took the parameter
-// form first. It is never an alternative to the comment.
-//
-// The service learns a public name and nothing else, so the payment preimage
-// is settlement proof only - it can never redeem the note. That is the whole
-// point: a payment preimage propagates to every routing node that forwards the
-// payment, and a note keyed by one is a note they can all spend.
-//
-// A cp1 goes as the comment alone: the h parameter is a hash-only extension,
-// and a mint may refuse a key under it. A cp1 is 61 characters, so it fits the
-// same 64 a mint must allow, and one whose key is not a curve point is refused
-// here, before anything is paid into a note nobody could ever spend.
+// MintInvoiceRequestWithHash asks for a mint invoice using a LUD-12 comment.
 func MintInvoiceRequestWithHash(payCallback string, amountMsat int64, h string) (Request, error) {
 	h = strings.ToLower(strings.TrimSpace(h))
+	if !IsCp1(h) && !IsPreimage(h) {
+		return Request{}, fmt.Errorf("%w: an output must be a bearer hash or a valid cp1", ErrRequestRefused)
+	}
 	params := [][2]string{{"amount", strconv.FormatInt(amountMsat, 10)}, {"comment", h}}
-	switch {
-	case IsCp1(h):
-		// the comment is the whole of it
-	case IsPreimage(h):
+	if IsPreimage(h) {
 		params = append(params, [2]string{"h", h})
-	default:
-		// Refused here rather than sent, so a wallet never pays for a quote the
-		// service was always going to reject.
-		return Request{}, fmt.Errorf("%w: an output must be a bearer note's 32-byte hex h or a cp1 naming a curve point - no invoice was requested", ErrRequestRefused)
 	}
 	built, err := withParams(payCallback, params)
 	if err != nil {
@@ -1032,7 +887,24 @@ func ParseInvoice(body []byte, requestedMsat int64) (Invoice, error) {
 	if value, ok := parsed["disposable"].(bool); ok && !value {
 		disposable = false
 	}
-	return Invoice{PR: pr, VerifyURL: str(parsed, "verify"), Disposable: disposable}, nil
+	cash, _ := parsed["lnurlcash"].(map[string]any)
+	credit, hasCredit := msat(cash, "credit")
+	return Invoice{
+		PR: pr, VerifyURL: str(parsed, "verify"), Disposable: disposable,
+		CreditMsat: credit, HasCredit: hasCredit && credit >= 0 && credit <= maxSafeInteger,
+	}, nil
+}
+
+// ParseMintInvoice validates the note credit against the advertised fees.
+func ParseMintInvoice(body []byte, requestedMsat int64, fee MintFee) (Invoice, error) {
+	invoice, err := ParseInvoice(body, requestedMsat)
+	if err != nil {
+		return Invoice{}, err
+	}
+	if !invoice.HasCredit || invoice.CreditMsat < max(1000, ApplyMintFee(requestedMsat, fee)) {
+		return Invoice{}, &ProtocolError{Detail: "the mint invoice must quote at least the credit its advertised fees give"}
+	}
+	return invoice, nil
 }
 
 // VerifyRequest builds a LUD-21 verify GET, to learn whether a mint or melt has
@@ -1062,4 +934,32 @@ func ParseVerify(body []byte) (InvoiceStatus, error) {
 		return InvoiceStatus{}, &ProtocolError{Detail: "the service returned an unexpected verify response"}
 	}
 	return InvoiceStatus{Settled: settled, Preimage: str(parsed, "preimage"), PR: pr}, nil
+}
+
+// MeltState is the settlement state at a melt's verify URL.
+type MeltState string
+
+const (
+	MeltInFlight MeltState = "in_flight"
+	MeltSettled  MeltState = "settled"
+	MeltFailed   MeltState = "failed"
+)
+
+// ParseMeltVerify reads whether a melt is still pending, settled or failed.
+func ParseMeltVerify(body []byte) (MeltState, error) {
+	parsed, err := decode(body)
+	if err != nil {
+		return "", err
+	}
+	if str(parsed, "status") == "ERROR" && !strings.EqualFold(strings.TrimSpace(str(parsed, "reason")), "rate limited") {
+		return MeltFailed, nil
+	}
+	status, err := ParseVerify(body)
+	if err != nil {
+		return "", err
+	}
+	if status.Settled {
+		return MeltSettled, nil
+	}
+	return MeltInFlight, nil
 }

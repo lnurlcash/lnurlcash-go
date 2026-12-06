@@ -34,7 +34,7 @@ func loadObject(t *testing.T, name string) map[string]any {
 	path := filepath.Join(vectorsDir(t), name)
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		t.Skipf("conformance vectors not found at %s - check out lnurlcash-conformance v0.16.2 or later alongside this repo, or set LNURLCASH_CONFORMANCE", path)
+		t.Skipf("conformance vectors not found at %s - check out lnurlcash-conformance v0.19.0 alongside this repo, or set LNURLCASH_CONFORMANCE", path)
 	}
 	var parsed map[string]any
 	if err := json.Unmarshal(raw, &parsed); err != nil {
@@ -136,6 +136,7 @@ type part2Certificate struct {
 	Digest     string `json:"digest"`
 	Signature  string `json:"signature"`
 	Cs1        string `json:"cs1"`
+	T          uint32 `json:"t"`
 }
 
 type part2LegacyNote struct {
@@ -159,6 +160,7 @@ type part2Vectors struct {
 	Certificates       []part2Certificate `json:"certificates"`
 	LegacyCertificates []part2Certificate `json:"legacyCertificates"`
 	AddressProofs      []struct {
+		Tag       string `json:"tag"`
 		Role      string `json:"role"`
 		Action    string `json:"action"`
 		Domain    string `json:"domain"`
@@ -402,7 +404,7 @@ func TestPart2Vectors(t *testing.T) {
 		"walletChain":        "S/a'/0/i",
 		"changeChain":        "S/a'/1/i",
 		"shareNote":          "S/a'/2/n'/i",
-		"certificateMessage": "LNURLcash:<domain>:<amount_msat>:<hex(Q)>",
+		"certificateMessage": "LNURLcash:<domain>:<amount_msat>:<hex(Q)>:<t>",
 	} {
 		if got, _ := vectors.Conventions[key].(string); got != want {
 			t.Fatalf("the vectors describe %s as %q, not the %q this package implements", key, got, want)
@@ -620,6 +622,9 @@ func TestPart2AddressProofVectors(t *testing.T) {
 	actions := map[string]bool{}
 	for _, proof := range vectors.AddressProofs {
 		actions[proof.Action] = true
+		if proof.Tag != "LNURLcash/"+proof.Action {
+			t.Errorf("unexpected proof tag %q", proof.Tag)
+		}
 		t.Run(proof.Action+"/"+proof.Username+"@"+proof.Domain, func(t *testing.T) {
 			secret, ok := shareKey[proof.SignerCx1]
 			if !ok {
@@ -738,10 +743,10 @@ func TestPart2CertificateVectors(t *testing.T) {
 	}
 	for _, c := range vectors.Certificates {
 		t.Run(fmt.Sprintf("%d msat at %s", c.AmountMsat, c.Domain), func(t *testing.T) {
-			if message, err := lnurlcash.NoteSignatureMessageForHash(c.NotePubkey, c.Domain, c.AmountMsat); err != nil || message != c.Message {
+			if message, err := lnurlcash.NoteSignatureMessageForHash(c.NotePubkey, c.Domain, c.AmountMsat, c.T); err != nil || message != c.Message {
 				t.Errorf("message = %q (%v), want %q", message, err, c.Message)
 			}
-			digest, err := lnurlcash.NoteSignatureDigestForHash(c.NotePubkey, c.Domain, c.AmountMsat)
+			digest, err := lnurlcash.NoteSignatureDigestForHash(c.NotePubkey, c.Domain, c.AmountMsat, c.T)
 			if err != nil || hex.EncodeToString(digest) != c.Digest {
 				t.Errorf("digest = %x (%v), want %s", digest, err, c.Digest)
 			}
@@ -749,20 +754,20 @@ func TestPart2CertificateVectors(t *testing.T) {
 			if !ok {
 				t.Fatalf("certifies %s, which no branch holds", c.NotePubkey)
 			}
-			if message, err := lnurlcash.NoteSignatureMessage(note.ck1, c.Domain, c.AmountMsat); err != nil || message != c.Message {
+			if message, err := lnurlcash.NoteSignatureMessage(note.ck1, c.Domain, c.AmountMsat, c.T); err != nil || message != c.Message {
 				t.Errorf("message from the ck1 = %q (%v), want %q", message, err, c.Message)
 			}
-			if digest, err := lnurlcash.NoteSignatureDigest(note.ck1, c.Domain, c.AmountMsat); err != nil || hex.EncodeToString(digest) != c.Digest {
+			if digest, err := lnurlcash.NoteSignatureDigest(note.ck1, c.Domain, c.AmountMsat, c.T); err != nil || hex.EncodeToString(digest) != c.Digest {
 				t.Errorf("digest from the ck1 = %x (%v), want %s", digest, err, c.Digest)
 			}
 
 			signature := hex65(t, c.Signature)
 			requireLayout(t, signature)
-			if got, err := lnurlcash.EncodeCs1WithAmount(c.AmountMsat, signature); err != nil || got != c.Cs1 {
+			if got, err := lnurlcash.EncodeCs1WithAmount(c.AmountMsat, signature, c.T); err != nil || got != c.Cs1 {
 				t.Errorf("cs1 = %s (%v), want %s", got, err, c.Cs1)
 			}
 			decoded, err := lnurlcash.DecodeCs1WithAmount(c.Cs1)
-			if err != nil || decoded.AmountMsat != c.AmountMsat || decoded.Signature != signature {
+			if err != nil || decoded.AmountMsat != c.AmountMsat || decoded.Signature != signature || !decoded.HasSignedAt || decoded.SignedAt != c.T {
 				t.Fatalf("cs1 does not decode to the signature: %v", err)
 			}
 			if lnurlcash.IsCs1(c.Cs1) || !lnurlcash.IsCs1WithAmount(c.Cs1) {
@@ -807,7 +812,7 @@ func TestPart2CertificateVectors(t *testing.T) {
 			}
 			// a cs1 whose prefix states another amount than the one it signs
 			// proves nothing, whichever amount is asked about
-			relabelled, _ := lnurlcash.EncodeCs1WithAmount(c.AmountMsat+1000, signature)
+			relabelled, _ := lnurlcash.EncodeCs1WithAmount(c.AmountMsat+1000, signature, c.T)
 			for _, asked := range []int64{c.AmountMsat, c.AmountMsat + 1000} {
 				if lnurlcash.VerifyNoteCertificate(c.NotePubkey, c.Domain, asked, relabelled, mintPubkey) {
 					t.Errorf("a relabelled cs1 verified for %d", asked)
@@ -852,6 +857,7 @@ func TestPart2CertificateVectors(t *testing.T) {
 
 	// Certificates over the superseded message without a domain: still read on
 	// notes people hold, reported as legacy, and never as the current one.
+	unmarshalInto(t, loadVectors(t, "untimed-certificates.json")["legacyCertificates"], &vectors.LegacyCertificates)
 	if len(vectors.LegacyCertificates) == 0 {
 		t.Fatal("no legacy certificates")
 	}
@@ -904,7 +910,7 @@ func TestPart2StringVectors(t *testing.T) {
 		},
 		"cs1": func(v string) (string, error) {
 			c, err := lnurlcash.DecodeCs1WithAmount(v)
-			return hex.EncodeToString(c.Signature[:]), err
+			return fmt.Sprintf("%x%08x", c.Signature, c.SignedAt), err
 		},
 		"cx1": func(v string) (string, error) {
 			c, err := lnurlcash.DecodeCx1(v)
@@ -1133,11 +1139,12 @@ func TestLUD25SpecVectors(t *testing.T) {
 	}
 	for _, cert := range jlist(t, certificates, "cases") {
 		amount := jnum(t, cert, "amount_msat")
+		stamp := uint32(jnum(t, cert, "t"))
 		at := fmt.Sprintf("%d msat", amount)
-		if got, err := lnurlcash.NoteSignatureMessageForHash(q, domain, amount); err != nil || got != jstr(t, cert, "message") {
+		if got, err := lnurlcash.NoteSignatureMessageForHash(q, domain, amount, stamp); err != nil || got != jstr(t, cert, "message") {
 			t.Errorf("%s: message = %q (%v), want %q", at, got, err, jstr(t, cert, "message"))
 		}
-		digest, err := lnurlcash.NoteSignatureDigestForHash(q, domain, amount)
+		digest, err := lnurlcash.NoteSignatureDigestForHash(q, domain, amount, stamp)
 		if err != nil || hex.EncodeToString(digest) != jstr(t, cert, "digest") {
 			t.Fatalf("%s: digest = %x (%v), want %s", at, digest, err, jstr(t, cert, "digest"))
 		}
@@ -1145,7 +1152,7 @@ func TestLUD25SpecVectors(t *testing.T) {
 		if got := hex.EncodeToString(signature[:]); got != jstr(t, cert, "signature") {
 			t.Errorf("%s: signature = %s, want %s", at, got, jstr(t, cert, "signature"))
 		}
-		cs1, err := lnurlcash.EncodeCs1WithAmount(amount, signature)
+		cs1, err := lnurlcash.EncodeCs1WithAmount(amount, signature, stamp)
 		if err != nil || cs1 != jstr(t, cert, "cs1") {
 			t.Errorf("%s: cs1 = %s (%v), want %s", at, cs1, err, jstr(t, cert, "cs1"))
 		}
@@ -1225,11 +1232,12 @@ func TestLUD25SpecVectors(t *testing.T) {
 
 	cert := jobj(t, b, "certificate")
 	amount := jnum(t, cert, "amount_msat")
+	stamp := uint32(jnum(t, cert, "t"))
 	url := jstr(t, b, "note_url")
-	if got, err := lnurlcash.NoteSignatureMessage(preimage, url, amount); err != nil || got != jstr(t, cert, "message") {
+	if got, err := lnurlcash.NoteSignatureMessage(preimage, url, amount, stamp); err != nil || got != jstr(t, cert, "message") {
 		t.Errorf("message from the preimage = %q (%v), want %q", got, err, jstr(t, cert, "message"))
 	}
-	digest, err := lnurlcash.NoteSignatureDigest(preimage, url, amount)
+	digest, err := lnurlcash.NoteSignatureDigest(preimage, url, amount, stamp)
 	if err != nil || hex.EncodeToString(digest) != jstr(t, cert, "digest") {
 		t.Fatalf("digest = %x (%v), want %s", digest, err, jstr(t, cert, "digest"))
 	}
@@ -1239,7 +1247,7 @@ func TestLUD25SpecVectors(t *testing.T) {
 	}
 	requireLayout(t, signature)
 	cs1 := jstr(t, cert, "cs1")
-	if got, err := lnurlcash.EncodeCs1WithAmount(amount, signature); err != nil || got != cs1 {
+	if got, err := lnurlcash.EncodeCs1WithAmount(amount, signature, stamp); err != nil || got != cs1 {
 		t.Errorf("cs1 = %s (%v), want %s", got, err, cs1)
 	}
 	noteDomain, err := lnurlcash.SpendDomainOf(url)

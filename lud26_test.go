@@ -93,12 +93,8 @@ func TestACx1IsSixtyFiveBytesAndTheOldShapeIsRefused(t *testing.T) {
 func TestACertificateWithARecoveryIDAboveThreeIsRefused(t *testing.T) {
 	var signature [65]byte
 	signature[64] = 4
-	cs1, err := lnurlcash.EncodeCs1WithAmount(1000, signature)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := lnurlcash.DecodeCs1WithAmount(cs1); err == nil || lnurlcash.IsCs1WithAmount(cs1) {
-		t.Error("an amount-bearing cs1 with a recovery id of 4 was accepted")
+	if _, err := lnurlcash.EncodeCs1WithAmount(1000, signature, 1800000000); err == nil {
+		t.Fatal("encoded a certificate with recovery id 4")
 	}
 }
 
@@ -180,8 +176,8 @@ func TestAnInternalTransferSendsTheWholeNoteToTheCallback(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", link, err)
 		}
-		want := "https://mint.example/.well-known/lnurlp/bob/cb?amount=21000&k1=" + k1
-		if request.URL != want || len(request.NewSecrets) != 0 {
+		want := "https://mint.example/.well-known/lnurlp/bob/cb"
+		if request.URL != want || request.Method != "POST" || request.Body != "amount=21000&k1="+k1 || len(request.NewSecrets) != 0 {
 			t.Errorf("%s: request = %+v, want %s", link, request, want)
 		}
 	}
@@ -238,7 +234,7 @@ func TestAnAddressProofRefusesWhatIsNotARegistrationShape(t *testing.T) {
 		t.Errorf("an upper-case cx1 signs %q (%v), want %q", upper, err, lower)
 	}
 	// an unregister proof binds no cx1 and names no other thing
-	if message, err := lnurlcash.AddressProofMessage("unregister", "mint.example", "Alice", ""); err != nil || message != "LNURLcash:unregister:mint.example:alice" {
+	if message, err := lnurlcash.AddressProofMessage("unregister", "mint.example", "Alice", ""); err != nil || message != "mint.example:alice" {
 		t.Errorf("unregister = %q (%v)", message, err)
 	}
 	key, _ := hex.DecodeString(strings.Repeat("11", 32))

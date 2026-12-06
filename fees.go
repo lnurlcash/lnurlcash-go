@@ -128,6 +128,17 @@ func ParseMintFee(metadata string) (MintFee, bool) {
 //
 // This is the single most likely thing for a port to get wrong, because a naive
 // version passes every small test.
+// ParseFees reads a fee schedule from the response's lnurlcash object.
+func ParseFees(cash map[string]any) (MintFee, bool) {
+	fees, _ := cash["fees"].(map[string]any)
+	base, hasBase := msat(fees, "base_msat")
+	ppm, hasPPM := msat(fees, "ppm")
+	if !hasBase || !hasPPM || base < 0 || base > maxSafeInteger || ppm < 0 || ppm >= 1_000_000 {
+		return MintFee{}, false
+	}
+	return MintFee{BaseFeeMsat: base, FeePpm: ppm}, true
+}
+
 func proportionalFee(grossMsat, feePpm int64) int64 {
 	return (grossMsat/1_000_000)*feePpm + ((grossMsat%1_000_000)*feePpm)/1_000_000
 }

@@ -581,10 +581,10 @@ func TestShortFormVectors(t *testing.T) {
 				t.Errorf("%.12s... opens %s (%v), want %s", spend, id, err, c.Q)
 			}
 		}
-		// either spelling of an output goes to the mint as p1
+		// either spelling of an output goes to the mint as p
 		for _, output := range []string{c.Cp1Slot.Hex, c.Cp1Slot.SameAs} {
 			request, err := lnurlcash.RotateRequestWithHash("https://mint.example/w/cb", c.K1Slot.Hex, output)
-			if err != nil || queryOf(t, request.URL).Get("p1") != output {
+			if err != nil || queryOf(t, "?"+request.Body).Get("p") != output {
 				t.Errorf("a rotate to %.12s... = %s (%v)", output, request.URL, err)
 			}
 		}

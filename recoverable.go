@@ -178,8 +178,10 @@ func IsCs1(value string) bool {
 
 // Cs1 is a current amount-bearing mint certificate.
 type Cs1 struct {
-	AmountMsat int64
-	Signature  [65]byte
+	AmountMsat  int64
+	Signature   [65]byte
+	SignedAt    uint32
+	HasSignedAt bool
 }
 
 func encodeCs1AmountSuffix(amountMsat int64) string {
@@ -249,17 +251,28 @@ func decodeCs1AmountSuffix(value string) (int64, bool) {
 // prefix is cs followed by the amount using BOLT 11 amount suffix rules; its
 // payload is the mint's 65-byte recoverable signature over that same amount
 // and the note key.
-func EncodeCs1WithAmount(amountMsat int64, signature [65]byte) (string, error) {
+func EncodeCs1WithAmount(amountMsat int64, signature [65]byte, signedAt ...uint32) (string, error) {
 	if amountMsat < 0 {
 		return "", fmt.Errorf("amountMsat must be non-negative")
 	}
-	return encodeFixed("cs"+encodeCs1AmountSuffix(amountMsat), signature[:]), nil
+	if len(signedAt) > 1 || signature[64] > 3 {
+		return "", fmt.Errorf("a certificate requires a recoverable signature and at most one timestamp")
+	}
+	payload := signature[:]
+	if len(signedAt) == 1 {
+		payload = binary.BigEndian.AppendUint32(payload, signedAt[0])
+	}
+	return encodeFixed("cs"+encodeCs1AmountSuffix(amountMsat), payload), nil
 }
 
 // DecodeCs1WithAmount reads a current certificate and the amount carried by
 // its prefix. It deliberately rejects the legacy fixed cs prefix, which has no
 // amount to return.
 func DecodeCs1WithAmount(value string) (Cs1, error) {
+	return decodeCs1WithAmount(value, false)
+}
+
+func decodeCs1WithAmount(value string, allowUntimed bool) (Cs1, error) {
 	var out Cs1
 	invalid := func(why string) error {
 		return &ProtocolError{Detail: "not an amount-bearing cs1: " + why}
@@ -282,8 +295,8 @@ func DecodeCs1WithAmount(value string) (Cs1, error) {
 	if err != nil {
 		return out, invalid("the padding is not zero")
 	}
-	if len(payload) != len(out.Signature) {
-		return out, invalid(fmt.Sprintf("the payload is %d bytes, not %d", len(payload), len(out.Signature)))
+	if len(payload) != 69 && !(allowUntimed && len(payload) == 65) {
+		return out, invalid("the payload must be 69 bytes")
 	}
 	// LUD-25 has a SERVICE refuse a recovery id above 3
 	if payload[64] > 3 {
@@ -291,6 +304,10 @@ func DecodeCs1WithAmount(value string) (Cs1, error) {
 	}
 	out.AmountMsat = amount
 	copy(out.Signature[:], payload)
+	if len(payload) == 69 {
+		out.SignedAt = binary.BigEndian.Uint32(payload[65:])
+		out.HasSignedAt = true
+	}
 	return out, nil
 }
 
@@ -302,7 +319,7 @@ func IsCs1WithAmount(value string) bool {
 
 // DecodeAnyCs1 reads the signature from either current or legacy form.
 func DecodeAnyCs1(value string) ([65]byte, error) {
-	if current, err := DecodeCs1WithAmount(value); err == nil {
+	if current, err := decodeCs1WithAmount(value, true); err == nil {
 		return current.Signature, nil
 	}
 	return DecodeCs1(value)

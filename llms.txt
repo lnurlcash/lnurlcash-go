@@ -4,28 +4,14 @@ LNURLcash (LUD-25) bearer note client for Go. MIT.
 
 go get github.com/lnurlcash/lnurlcash-go
 
-## CRITICAL: HTTP retries
+## Wire protocol
 
-Every LNURLcash mutation (rotate/split/merge/melt) is an HTTP GET, but is NOT
-idempotent - the first attempt burns the input note. net/http retries an
-idempotent request sent on a REUSED connection, and a client with no Transport
-uses the process-wide http.DefaultTransport pool.
-
-LUD-25 closed this at the service end: a service MUST answer a byte-identical
-retried rotate/split/merge with the success it already returned, c and c2
-included where it gave any.
-So Client re-sends a mutation whose answer was lost, on purpose and bounded
-(Client.MutationRetries; 0 means the default of one extra attempt, negative
-turns it off), and a dropped connection usually resolves into a completed
-mutation. NEVER a melt: it carries pr, is paid asynchronously and has no replay
-guarantee. Never a definitive refusal. The SAME Request goes out each time -
-the replay is matched on the notes the k1s open, p1, p2 and amount, so a fresh
-secret would make it a different mutation and a second real burn.
-
-NewClient() still sets DisableKeepAlives: a deliberate retry this package
-counts is not the same as an invisible one it does not, and a service that has
-not caught up still answers the second attempt as already spent. A
-caller-supplied *http.Client SHOULD do the same.
+LUD-25 and LUD-26 at b071263. Conformance 0.19.0. Lookups disclose only p.
+Swap POSTs a form with repeated k1, ordered p and one fewer amount than p.
+The last output receives the remainder. The success response carries c in
+output order. Melt uses GET with k1 and pr. Use the note's withdrawal bounds.
+Poll FetchMeltStatus using the receipt's verify URL. Retry only after a lost
+answer, using the original swap or the same melt invoice.
 
 ## CRITICAL: every note is a taproot output key Q
 
@@ -38,29 +24,17 @@ by the mint under hex(Q). A k1 is a SPEND of it:
             whose prevout is tagged_hash("LNURLcash/mint", domain). Spends at
             THAT mint only. Signing and verifying need the mint's domain
   cw1       leaf, control block, witness; Q recomputed from the control block
-An output (p1/p2, a lookup's p, a mint comment) is a cp1 or a bearer note's
+An output (p, a lookup's p, a mint comment) is a cp1 or a bearer note's
 hex h = sha256(preimage), the short form of its cp1. NoteIDOf(k1) is hex(Q),
 NOT sha256(k1). Domains: any URL or bare host, reduced to the lowercase
 hostname (no scheme, no port) by SpendDomainOf.
 
-## CRITICAL: certificates
+## Certificates
 
-A mint SHOULD certify every note with a cs1 over hex(Q) and the value, a
-bearer note included; a mint with no signer omits it. The tolerant default
-accepts an uncertified output named by a bearer h; a received certificate is
-passed through.
-
-An output named by a cp1 (p1, or p2 for a split's change) is owed its cs1 in
-c (c2 for the change) ALWAYS, whatever the Policy - this package's rule,
-stricter than LUD-25's SHOULD. Without it ParseMutation returns
-*UnverifiableError. That error means the mutation LANDED, so the note is REAL
-- persist NewSecrets(err) before anything else (empty from the *WithHash
-calls, where the caller named the output). ParseNoteInfo still refuses a
-withdrawRequest with no valid mintPubkey.
-
-The zero Policy is the default. Policy{RequireSignatures: true} demands a
-certificate for an output named by a bearer h too. Policy{AllowMissingMintPubkey:
-true} admits a mint with no mintPubkey. Nothing waives a cp1's cs1.
+NewClient requires a certificate for each output. A confirmed swap missing
+one returns UnverifiableError with any new secrets. Persist those secrets.
+An explicit zero Policy admits unsigned bearer outputs for compatibility.
+Current cs1 signs LNURLcash:<domain>:<amount_msat>:<hex(Q)>:<t>.
 
 ## API
 
@@ -130,7 +104,7 @@ No script interpreter.
 Key-path notes (recoverable.go):
 Below S (LUD-26), plain BIP-32; accounts and shares hardened, note index < 2^31:
   S/a'/0/i wallet (every note the wallet mints, rotates or merges into, a
-  split's p1)   S/a'/1/i change (a split's p2)   S/a'/2/n' share n (its cx1)
+  split's first output)   S/a'/1/i change (a split's change)   S/a'/2/n' share n (its cx1)
   S/a'/2/n'/i note i of share n, picked and credited by the mint
 NotePath: WalletNotePath(a, i) | ChangeNotePath(a, i) | ShareNotePath(a, n, i);
   ChainWallet 0, ChainChange 1, ChainShare 2; .Indices() -> BIP-32 steps below S
@@ -165,9 +139,9 @@ EncodeCs1WithAmount / DecodeCs1WithAmount / IsCs1WithAmount
   BOLT11 amount suffix. EncodeCs1 / DecodeCs1 / IsCs1 are LEGACY fixed-HRP.
   DecodeAnyCs1 / IsAnyCs1 accept either during migration.
 Wire: a spend goes wherever a k1 does. An output (cp1 or bearer h) goes as
-  p1/p2 on rotate/split/merge, p on a lookup, the comment on a mint invoice
+  p on rotate/split/merge, p on a lookup, the comment on a mint invoice
   (a bearer h also as h). An off-curve cp1 is refused before sending.
-Certificates (signature.go), cs1 over "LNURLcash:<domain>:<amount_msat>:<hex(Q)>":
+Certificates (signature.go), cs1 over "LNURLcash:<domain>:<amount_msat>:<hex(Q)>:<t>":
   VerifyNoteSignature(k1, domain, amountMsat, sig, mintPubkey) -> Certification
     checks k1 opens Q at domain first; then the legacy messages. The cs1's own
     prefix amount must equal amountMsat; recovery id last, 0 to 3
@@ -189,17 +163,15 @@ AddressProofMessage(action, domain, username, cx1) / AddressProofDigest(...)
   / SignAddressProof(shareSK, action, domain, username, cx1) -> [64]byte
   / VerifyAddressProof(signerCx1, sig, action, domain, username, cx1) bool
   raw BIP-340 by the share's own key (S/a'/2/n') over sha256 of
-    register   "LNURLcash:register:<domain>:<username>:<cx1>"
-    update     "LNURLcash:update:<domain>:<username>:<new cx1>"  (a PUT also
-               carries a register proof by the new share)
-    unregister "LNURLcash:unregister:<domain>:<username>"   (cx1 "")
+    BIP-340 tagged hash with tag LNURLcash/<action> and message
+    <domain>:<username>:<cx1>. Omit cx1 for unregister.
   username lowercased; cx1 in canonical lowercase. Verified against x(P) of the
   cx1 being registered, or for update/unregister the one on file
 InternalTransferRequest(payRequest, noteDomain, k1, amountMsat) / ParseInternalTransfer(body)
   pay a Lightning Address at the note's OWN mint with the note: refused unless
   its withdrawLink is on noteDomain; amount = the note's full value
-MintFee{BaseFeeMsat, FeePpm, AddressFeeMsat, HasAddressFee}  "Mint fees: a,b[,c]"
-  anywhere in the text/plain entry, values end at whitespace; c = LUD-26 address fee
+ParseFees reads lnurlcash.fees with base_msat and ppm. Address registration
+  quotes its fee in the returned pr.
 IsAlreadyInUse(err): the reason "already in use", exact (a burned note: Spent) or
   lnurl-mint's "Output already in use." (an output: ErrOutputInUse)
 
@@ -211,12 +183,10 @@ DecodeBolt11AmountMsat, IsBolt11Invoice, SameInvoice.
 
 No-I/O protocol layer: RotateRequest / SplitRequest / MergeRequest /
 MeltRequest / NoteInfoRequest / InvoiceRequest / VerifyRequest return
-Request{URL, NewSecrets}; ParseNoteInfo(body, queriedURL, Policy) /
-ParseMutation(body, request, MutationKind, Policy) / ParseInvoice /
+Request{URL, Method, Body, NewSecrets}; ParseNoteInfo(body, queriedURL, Policy) /
+ParseMutation(body, request, MutationKind, Policy) / ParseInvoice / ParseMintInvoice /
 ParseVerify / ParsePayRequest / ParseMintAddress read the body.
-ParseMutation takes the Request back and reads which outputs were cp1 off its
-URL (p1/p2), so a Request{URL, NewSecrets} rebuilt from persisted fields keeps
-the rule.
+ParseMutation reads the ordered outputs from the request body.
 MutationKind is MutationMelt / MutationRotate / MutationSplit / MutationMerge
 and says what the response owes - a melt mints nothing and owes no signature.
 
@@ -230,9 +200,9 @@ IsSpent(err)                       authoritative: already burned. LUD-25's exact
                                    "already in use" is read as this (it also
                                    answers a taken output; see IsAlreadyInUse)
 IsAlreadyInUse(err)                "already in use" in either reading: a burned
-                                   note or a taken p1/p2. A recovery scan counts
+                                   note or a taken p. A recovery scan counts
                                    it as a used index
-errors.Is(err, ErrOutputInUse)     lnurl-mint's "Output already in use.": a p1/p2
+errors.Is(err, ErrOutputInUse)     lnurl-mint's "Output already in use.": a p
                                    is taken. Nothing burned; name a fresh output
 IsUnknownNote(err)                 service does not recognise it
 IsAmbiguous(err)                   outcome UNKNOWN - assume nothing

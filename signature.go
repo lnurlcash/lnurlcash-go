@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/btcsuite/btcd/btcec/v2"
@@ -58,8 +59,11 @@ func AddressProofMessage(action, domain, username, cx1 string) (string, error) {
 		return "", &ProtocolError{Detail: "an address proof names the SERVICE's domain"}
 	}
 	username = strings.ToLower(strings.TrimSpace(username))
-	if username == "" {
-		return "", &ProtocolError{Detail: "an address proof names a username"}
+	if username == "" || username == "mint" || username == "_" ||
+		strings.ContainsFunc(username, func(r rune) bool {
+			return !strings.ContainsRune("abcdefghijklmnopqrstuvwxyz0123456789-_.", r)
+		}) {
+		return "", &ProtocolError{Detail: "an address proof requires a valid LUD-16 username"}
 	}
 	canonical := ""
 	if cx1 != "" {
@@ -71,9 +75,9 @@ func AddressProofMessage(action, domain, username, cx1 string) (string, error) {
 	}
 	switch {
 	case (action == "register" || action == "update") && canonical != "":
-		return domainTag + ":" + action + ":" + host + ":" + username + ":" + canonical, nil
+		return host + ":" + username + ":" + canonical, nil
 	case action == "unregister" && cx1 == "":
-		return domainTag + ":unregister:" + host + ":" + username, nil
+		return host + ":" + username, nil
 	case action == "register" || action == "update":
 		return "", &ProtocolError{Detail: "a " + action + " proof binds the cx1 it puts on file"}
 	case action == "unregister":
@@ -91,7 +95,7 @@ func AddressProofDigest(action, domain, username, cx1 string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	digest := sha256.Sum256([]byte(message))
+	digest := taggedHash(domainTag+"/"+action, []byte(message))
 	return digest[:], nil
 }
 
@@ -146,37 +150,45 @@ func VerifyAddressProof(signer string, signature []byte, action, domain, usernam
 // opens at domain (a note URL, a mint URL or a bare host), over hex(Q) of the
 // note (see NoteIDOf). An error for a k1 that is no spend or a domain that
 // names none.
-func NoteSignatureMessage(k1, domain string, amountMsat int64) (string, error) {
+func NoteSignatureMessage(k1, domain string, amountMsat int64, signedAt ...uint32) (string, error) {
 	id, err := NoteIDOf(k1)
 	if err != nil {
 		return "", err
 	}
-	return NoteSignatureMessageForHash(id, domain, amountMsat)
+	return NoteSignatureMessageForHash(id, domain, amountMsat, signedAt...)
 }
 
 // NoteSignatureMessageForHash is the same message for a caller holding a note's
 // id as 32 bytes of hex rather than a spend of it: hex(Q), used as given,
 // lowercased, which is all a watcher holding only a cx1 has.
-func NoteSignatureMessageForHash(id, domain string, amountMsat int64) (string, error) {
+func NoteSignatureMessageForHash(id, domain string, amountMsat int64, signedAt ...uint32) (string, error) {
 	host, err := SpendDomainOf(domain)
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("%s:%s:%d:%s", domainTag, host, amountMsat, strings.ToLower(strings.TrimSpace(id))), nil
+	message := fmt.Sprintf("%s:%s:%d:%s", domainTag, host, amountMsat, strings.ToLower(strings.TrimSpace(id)))
+	switch len(signedAt) {
+	case 0:
+		return message, nil
+	case 1:
+		return message + ":" + strconv.FormatUint(uint64(signedAt[0]), 10), nil
+	default:
+		return "", &ProtocolError{Detail: "a certificate has one signing timestamp"}
+	}
 }
 
 // NoteSignatureDigest returns the digest a signer actually put its pen to.
-func NoteSignatureDigest(k1, domain string, amountMsat int64) ([]byte, error) {
+func NoteSignatureDigest(k1, domain string, amountMsat int64, signedAt ...uint32) ([]byte, error) {
 	id, err := NoteIDOf(k1)
 	if err != nil {
 		return nil, err
 	}
-	return NoteSignatureDigestForHash(id, domain, amountMsat)
+	return NoteSignatureDigestForHash(id, domain, amountMsat, signedAt...)
 }
 
 // NoteSignatureDigestForHash is NoteSignatureDigest for a note's hex id.
-func NoteSignatureDigestForHash(id, domain string, amountMsat int64) ([]byte, error) {
-	message, err := NoteSignatureMessageForHash(id, domain, amountMsat)
+func NoteSignatureDigestForHash(id, domain string, amountMsat int64, signedAt ...uint32) ([]byte, error) {
+	message, err := NoteSignatureMessageForHash(id, domain, amountMsat, signedAt...)
 	if err != nil {
 		return nil, err
 	}
@@ -307,7 +319,7 @@ func VerifyNoteURL(noteURL, mintPubkeyHex string) (int64, Certification) {
 		return 0, NotCertified
 	}
 	amount, ok := int64(0), false
-	if certificate, err := DecodeCs1WithAmount(signature); err == nil {
+	if certificate, err := decodeCs1WithAmount(signature, true); err == nil {
 		amount, ok = certificate.AmountMsat, true
 	} else {
 		amount, ok = NoteDeclaredAmountMsat(noteURL)
@@ -323,6 +335,12 @@ func VerifyNoteURL(noteURL, mintPubkeyHex string) (int64, Certification) {
 func certifiedOver(q, bearerHash, domain string, amountMsat int64, signature, mintPubkeyHex string) Certification {
 	if VerifyNoteCertificate(q, domain, amountMsat, signature, mintPubkeyHex) {
 		return CertifiedOverQ
+	}
+	if cert, err := decodeCs1WithAmount(signature, true); err == nil && !cert.HasSignedAt && cert.AmountMsat == amountMsat {
+		digest, err := NoteSignatureDigestForHash(q, domain, amountMsat)
+		if err == nil && recoversTo(digest, cert.Signature[:], false, mintPubkeyHex) {
+			return CertifiedOverLegacyQ
+		}
 	}
 	if VerifyLegacyNoteSignatureHash(q, amountMsat, signature, mintPubkeyHex) {
 		return CertifiedOverLegacyQ
@@ -345,12 +363,12 @@ func VerifyNoteCertificate(id, domain string, amountMsat int64, signature, mintP
 	if !IsPreimage(id) {
 		return false
 	}
-	digest, err := NoteSignatureDigestForHash(id, domain, amountMsat)
-	if err != nil {
+	certificate, err := DecodeCs1WithAmount(signature)
+	if err != nil || certificate.AmountMsat != amountMsat {
 		return false
 	}
-	raw, ok := certificateBytes(signature, amountMsat, false)
-	return ok && recoversTo(digest, raw, false, mintPubkeyHex)
+	digest, err := NoteSignatureDigestForHash(id, domain, amountMsat, certificate.SignedAt)
+	return err == nil && recoversTo(digest, certificate.Signature[:], false, mintPubkeyHex)
 }
 
 // VerifyLegacyNoteSignatureHash is VerifyNoteCertificate for the superseded
@@ -372,11 +390,11 @@ func VerifyLegacyNoteSignatureHash(id string, amountMsat int64, signature, mintP
 // layout has.
 func certificateBytes(value string, amountMsat int64, lenient bool) ([]byte, bool) {
 	trimmed := strings.TrimSpace(value)
-	if certificate, err := DecodeCs1WithAmount(trimmed); err == nil {
+	if certificate, err := decodeCs1WithAmount(trimmed, true); err == nil {
 		// An amount-bearing cs1 must state the amount it signs: a payload moved
 		// under another amount's prefix would otherwise verify while
 		// displaying an amount nobody certified.
-		if certificate.AmountMsat != amountMsat {
+		if certificate.AmountMsat != amountMsat || certificate.HasSignedAt {
 			return nil, false
 		}
 		return certificate.Signature[:], true
